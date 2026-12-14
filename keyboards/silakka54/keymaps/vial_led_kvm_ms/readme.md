@@ -11,7 +11,7 @@ Built on top of `vial_led_kvm_exp` (Vial, 8 layers, per-layer RP2040-Zero LED, U
   - **Brazilian Portuguese (`S1+tech`, 169 KB):** trained on 40M chars of PT-BR and fine-tuned with tech vocabulary, 55-symbol vocab (`ç á à â ã é ê í ó ô õ ú`), 20,617-word clean PT-BR+tech wordlist, and automatic **ABNT2 dead-key accenting**. Model weights & script: [`Trecto/keyboard-169kb-pt-br`](https://huggingface.co/Trecto/keyboard-169kb-pt-br).
 - **Split RP2040-Zero LEDs (`RGBLED_SPLIT { 1, 1 }`):**
   - General layer & Caps Lock brightness reduced to a soft glow (`28/255`).
-  - **Right half LED only (`120/255` green)** lights up whenever the Portuguese model is active (auto-detected or manually locked), synced over TRRS.
+  - **Right half LED only (`28/255` dim green)** lights up whenever the Portuguese model is active (auto-detected or manually locked), synced over TRRS.
 - **Zero typing lag (Core 1 offload + 240 MHz + Q15 SRAM engine):**
   - Pure fixed-point Q15 / block-int16 inference with `int8` KV cache, active model weights copied into SRAM, and an SRAM-resident 32-bit word-packed matmul kernel running on **RP2040 Core 1** via ChibiOS (`RP_CORE1_START`).
   - Core 0 handles USB/matrix scanning with `0.00 ms` stall; Core 1 parks safely in SRAM during Vial EEPROM flash writes.

@@ -86,9 +86,9 @@ enum rgb_layers {
     RGB_LAYER_CAPS
 };
 
-// Dim general brightness (28/255) for layers & Caps; brighter right-only LED (120/255) when PT-BR is active.
+// Dim general brightness (28/255) for layers, Caps, and right-only PT-BR indicator.
 #define LED_DIM_VAL 28
-#define LED_PT_VAL  120
+#define LED_PT_VAL  28
 
 // Define lighting layers for the RP2040 LEDs (LED 0 = Left, LED 1 = Right)
 const rgblight_segment_t PROGMEM rgb_l0[] =
