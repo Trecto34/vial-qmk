@@ -26,7 +26,8 @@
 
 typedef struct {
     float step;
-    const int8_t *numbers;
+    const float *row_scales;  // non-NULL for MKS4 per-row Q4 matrices
+    const int8_t *numbers;    // int8 weights (MKS1) or offset-binary uint4 packed nibbles (MKS4)
 } table_t;
 
 enum { Q, K, V, O, GATE, UP, DOWN, LINEARS };
@@ -44,6 +45,7 @@ typedef struct {
 
 static uint8_t vocab, width, layers, heads, hidden, head_size, length;
 static bool fast_mode = true;
+static bool is_q4_model = false;
 static float shrink;
 static float turn[MS_MAX_WIDTH / 2];
 
@@ -78,6 +80,7 @@ static uint32_t ms_ram_cached = 0;
 
 static const uint8_t *take(const uint8_t *at, table_t *table, uint32_t count) {
     memcpy(&table->step, at, 4);
+    table->row_scales = NULL;
     uint32_t off = (uint32_t)(at + 4 - ms_flash_base);
     if (off + count <= ms_ram_cached) {
         table->numbers = (const int8_t *)(model_ram + off);
@@ -87,12 +90,28 @@ static const uint8_t *take(const uint8_t *at, table_t *table, uint32_t count) {
     return at + 4 + count;
 }
 
+static const uint8_t *take_q4(const uint8_t *at, table_t *table, uint16_t inputs, uint16_t outputs) {
+    uint32_t scale_bytes = (uint32_t)outputs * 4u;
+    uint32_t weight_bytes = (uint32_t)outputs * (uint32_t)(inputs >> 1);
+    uint32_t off_s = (uint32_t)(at - ms_flash_base);
+    uint32_t off_w = off_s + scale_bytes;
+    table->step = 0.0f;
+    if (off_w + weight_bytes <= ms_ram_cached) {
+        table->row_scales = (const float *)(model_ram + off_s);
+        table->numbers = (const int8_t *)(model_ram + off_w);
+    } else {
+        table->row_scales = (const float *)at;
+        table->numbers = (const int8_t *)(at + scale_bytes);
+    }
+    return at + scale_bytes + weight_bytes;
+}
+
 static void shape(uint8_t i, uint16_t *inputs, uint16_t *outputs) {
     *inputs = i == DOWN ? hidden : width;
     *outputs = i == GATE || i == UP ? hidden : width;
 }
 
-static uint32_t packed_size(uint8_t v, uint8_t w, uint8_t l, uint8_t h) {
+static uint32_t packed_size_mks1(uint8_t v, uint8_t w, uint8_t l, uint8_t h) {
     uint32_t n = 16 + (4 + (uint32_t)v * w);
     for (uint8_t k = 0; k < l; k++) {
         n += (4 + w) + 4 * (4 + (uint32_t)w * w);
@@ -102,14 +121,30 @@ static uint32_t packed_size(uint8_t v, uint8_t w, uint8_t l, uint8_t h) {
     return n;
 }
 
+static uint32_t packed_size_mks4(uint8_t v, uint8_t w, uint8_t l, uint8_t h) {
+    uint32_t n = 16 + (4 + (uint32_t)v * w);
+    for (uint8_t k = 0; k < l; k++) {
+        n += (4 + w) + 4 * ((uint32_t)w * 4u + (uint32_t)w * (w >> 1));
+        n += (4 + w)
+           + 2 * ((uint32_t)h * 4u + (uint32_t)h * (w >> 1))
+           + ((uint32_t)w * 4u + (uint32_t)w * (h >> 1));
+    }
+    n += (4 + w);
+    return n;
+}
+
 bool ms_open(const uint8_t *packed) {
-    if (memcmp(packed, "MKS1", 4)) return false;
+    bool q4 = (memcmp(packed, "MKS4", 4) == 0);
+    if (!q4 && memcmp(packed, "MKS1", 4) != 0) return false;
     vocab = packed[4], width = packed[5], layers = packed[6], heads = packed[7], hidden = packed[8];
     if (vocab == 0 || vocab > MS_SYMBOLS || packed[9] != MS_CONTEXT) return false;
     if (width > MS_MAX_WIDTH || layers > MS_MAX_LAYERS || hidden > MS_MAX_HIDDEN) return false;
     if (!heads || width % heads || (width / heads) % 2) return false;
+    if (q4 && ((width & 7u) || (hidden & 7u))) return false;
 
-    uint32_t total_bytes = packed_size(vocab, width, layers, hidden);
+    is_q4_model = q4;
+    uint32_t total_bytes = q4 ? packed_size_mks4(vocab, width, layers, hidden)
+                              : packed_size_mks1(vocab, width, layers, hidden);
     ms_flash_base = packed;
     ms_ram_cached = total_bytes <= MS_MODEL_RAM_BYTES ? total_bytes : MS_MODEL_RAM_BYTES;
     memcpy(model_ram, packed, ms_ram_cached);
@@ -120,12 +155,16 @@ bool ms_open(const uint8_t *packed) {
     at = take(at, &symbols, (uint32_t)vocab * width);
     for (uint8_t l = 0; l < layers; l++) {
         at = take(at, &stack[l].attention_norm, width);
-        for (uint8_t i = Q; i <= O; i++) at = take(at, &stack[l].linear[i], (uint32_t)width * width);
+        for (uint8_t i = Q; i <= O; i++) {
+            at = q4 ? take_q4(at, &stack[l].linear[i], width, width)
+                    : take(at, &stack[l].linear[i], (uint32_t)width * width);
+        }
         at = take(at, &stack[l].mlp_norm, width);
         for (uint8_t i = GATE; i <= DOWN; i++) {
             uint16_t inputs, outputs;
             shape(i, &inputs, &outputs);
-            at = take(at, &stack[l].linear[i], (uint32_t)inputs * outputs);
+            at = q4 ? take_q4(at, &stack[l].linear[i], inputs, outputs)
+                    : take(at, &stack[l].linear[i], (uint32_t)inputs * outputs);
         }
     }
     take(at, &final_norm, width);
@@ -258,9 +297,61 @@ static void MS_RAM_FUNC(q_multiply_core)(const int8_t *row, const int16_t *xv, i
     }
 }
 
-// Pure integer matmul: int8 weights x int16 qvec -> int16 qvec (zero float per element!)
+// Ultra-fast SRAM-resident 32-bit word-packed offset-binary Q4 (8 weights/load!) x int16 matmul.
+// Uses dot(q - 8, x) = dot(q, x) - 8 * sum(x) -> ZERO nibble sign extension on ARM Cortex-M0+!
+static void MS_RAM_FUNC(q4_multiply_core)(const uint8_t *packed, const int16_t *xv, int32_t *acc, uint16_t inputs, uint16_t outputs) {
+    int32_t sum_x = 0;
+    for (uint16_t i = 0; i < inputs; i++) sum_x += xv[i];
+    int32_t bias = sum_x << 3;
+    const uint32_t *wp = (const uint32_t *)packed;
+    uint16_t octs = inputs >> 3;
+    for (uint16_t o = 0; o < outputs; o++) {
+        const int16_t *xp = xv;
+        int32_t sum = -bias;
+        uint16_t k = octs;
+        do {
+            uint32_t w = *wp++;
+            sum += (int32_t)(w & 0xFu) * xp[0];
+            sum += (int32_t)((w >> 4) & 0xFu) * xp[1];
+            sum += (int32_t)((w >> 8) & 0xFu) * xp[2];
+            sum += (int32_t)((w >> 12) & 0xFu) * xp[3];
+            sum += (int32_t)((w >> 16) & 0xFu) * xp[4];
+            sum += (int32_t)((w >> 20) & 0xFu) * xp[5];
+            sum += (int32_t)((w >> 24) & 0xFu) * xp[6];
+            sum += (int32_t)(w >> 28) * xp[7];
+            xp += 8;
+        } while (--k);
+        acc[o] = sum;
+    }
+}
+
+// Pure integer matmul: MKS1 int8 or MKS4 per-row Q4 weights x int16 qvec -> int16 qvec
 static void q_multiply(const table_t *weights, const qvec_t *x, qvec_t *out, uint16_t inputs, uint16_t outputs) {
     static int32_t acc[MS_MAX_DIM];
+    if (weights->row_scales) {
+        static float scaled[MS_MAX_DIM];
+        q4_multiply_core((const uint8_t *)weights->numbers, x->v, acc, inputs, outputs);
+        float max_a = 0.0f;
+        const float *rs = weights->row_scales;
+        for (uint16_t o = 0; o < outputs; o++) {
+            float v = (float)acc[o] * rs[o];
+            scaled[o] = v;
+            float a = v < 0.0f ? -v : v;
+            if (a > max_a) max_a = a;
+        }
+        if (max_a <= 1e-20f) {
+            memset(out->v, 0, outputs * sizeof(int16_t));
+            out->scale = 1e-12f;
+            return;
+        }
+        float inv = 16000.0f / max_a;
+        for (uint16_t o = 0; o < outputs; o++) {
+            float vf = scaled[o] * inv;
+            out->v[o] = (int16_t)(vf >= 0.0f ? (vf + 0.5f) : (vf - 0.5f));
+        }
+        out->scale = x->scale * (max_a * (1.0f / 16000.0f));
+        return;
+    }
     q_multiply_core(weights->numbers, x->v, acc, inputs, outputs);
     pack_i32_to_qvec(acc, outputs, x->scale * weights->step, out);
 }
@@ -430,7 +521,7 @@ static void ms_step_float_ref(uint8_t symbol, float next[MS_SYMBOLS]) {
 }
 
 void ms_step(uint8_t symbol, float next[MS_SYMBOLS]) {
-    if (!fast_mode) {
+    if (!fast_mode && !is_q4_model) {
         ms_step_float_ref(symbol, next);
         return;
     }

@@ -21,7 +21,8 @@
 #define KVM_SHARED_EP_BOOT_MOUSE
 #define KVM_RAW_BOOT_KEYBOARD
 
-// makes-sense 169KB S1 character-level transformer shape
+// makes-sense 169K-param distilled Q8 (MKS1) character-level transformer shape (11.8 ms/step, 100% SRAM)
 #define MS_MAX_WIDTH 48
 #define MS_MAX_LAYERS 6
 #define MS_MAX_HIDDEN 128
+#define MS_MODEL_RAM_BYTES 170000

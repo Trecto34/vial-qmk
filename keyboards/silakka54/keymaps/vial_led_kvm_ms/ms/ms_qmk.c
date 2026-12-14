@@ -11,8 +11,8 @@
 #include "model.h"
 #include "symbols.h"
 
-extern const uint8_t ms_model_en_data[], ms_words_en_data[];
-extern const uint8_t ms_model_pt_data[], ms_words_pt_data[];
+extern const uint8_t ms_model_en_data[], ms_words_en_data[], ms_bigrams_en_data[];
+extern const uint8_t ms_model_pt_data[], ms_words_pt_data[], ms_bigrams_pt_data[];
 extern const uint8_t ms_guard_data[];
 
 // Gaming-safe thresholds (no manual gaming mode/layer needed):
@@ -243,9 +243,13 @@ static __attribute__((noinline)) bool core1_switch_profile(ms_profile_t prof) {
     active_lang_v = (uint8_t)lang;
     __dmb();
     if (lang == KB_LANG_PT) {
-        return kb_open_lang(ms_model_pt_data, ms_words_pt_data, ms_guard_data, KB_LANG_PT);
+        bool r = kb_open_lang(ms_model_pt_data, ms_words_pt_data, ms_guard_data, KB_LANG_PT);
+        kb_set_bigrams(ms_bigrams_pt_data);
+        return r;
     }
-    return kb_open_lang(ms_model_en_data, ms_words_en_data, ms_guard_data, KB_LANG_EN);
+    bool r = kb_open_lang(ms_model_en_data, ms_words_en_data, ms_guard_data, KB_LANG_EN);
+    kb_set_bigrams(ms_bigrams_en_data);
+    return r;
 }
 
 static __attribute__((noinline)) void core1_run_stat(void) {
@@ -298,7 +302,9 @@ void ms_core1_entry(void) {
                         if (want != cur) {
                             const uint8_t *m = (want == KB_LANG_PT) ? ms_model_pt_data : ms_model_en_data;
                             const uint8_t *w = (want == KB_LANG_PT) ? ms_words_pt_data : ms_words_en_data;
+                            const uint8_t *bg = (want == KB_LANG_PT) ? ms_bigrams_pt_data : ms_bigrams_en_data;
                             if (kb_swap_lang(m, w, want)) {
+                                kb_set_bigrams(bg);
                                 active_lang_v = (uint8_t)want;
                                 __dmb();
                             }
@@ -732,7 +738,7 @@ void ms_qmk_work(void) {
                                    : (stat_profile == PROF_PT)  ? "pt-br"
                                    : (stat_profile == PROF_EN)  ? "en"
                                                                 : "off";
-        send_abnt2_text("makes-sense S1 (core1 240MHz): 64 steps q15=");
+        send_abnt2_text("makes-sense v3 S1 (core1 240MHz): 64 steps=");
         send_abnt2_text(get_u16_str((uint16_t)stat_fast_ms, '0'));
         send_abnt2_text("ms lang=");
         send_abnt2_text(mode_str);

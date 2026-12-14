@@ -1,4 +1,4 @@
-// Generated distilled S1 v2 (168816 bytes, vocab=43). Do not edit.
+// Generated distilled EN S1 Q8 MKS1 (168816 bytes, val_bpc=1.696). Do not edit.
 #include <stdint.h>
 
 const uint8_t ms_model_en_data[168816] __attribute__((aligned(4))) = {

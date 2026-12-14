@@ -1,4 +1,4 @@
-// Generated distilled S1 v2 (169392 bytes, vocab=55). Do not edit.
+// Generated distilled PT-BR S1 Q8 MKS1 (169392 bytes, val_bpc=1.551). Do not edit.
 #include <stdint.h>
 
 const uint8_t ms_model_pt_data[169392] __attribute__((aligned(4))) = {

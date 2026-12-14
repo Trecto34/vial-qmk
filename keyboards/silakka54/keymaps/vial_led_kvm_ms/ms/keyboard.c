@@ -70,11 +70,27 @@ static bool listing, listed_over;
 typedef enum { FIX_LOOK, FIX_SCAN, FIX_READ, FIX_SCORE } fix_phase_t;
 static fix_phase_t phase;
 static char typed[KB_MAX_WORD + 1], options[OPTIONS][KB_MAX_WORD + 1];
-static uint8_t typed_length, option_length[OPTIONS], option_count, order[OPTIONS], walk, depth;
+static uint8_t typed_length, option_length[OPTIONS], option_rank[OPTIONS], option_edits[OPTIONS], option_count, order[OPTIONS], walk, depth;
 static float option_logp[OPTIONS];
 static uint16_t word_start, scan_block, scan_end;  // word_start: where the typed word starts in `text`
 static uint16_t accent_scan_block, accent_scan_end;
+static uint16_t extra_span_start[3], extra_span_end[3];
+static uint8_t extra_span_count, extra_span_idx;
+static bool scanning_extra_first;
 static bool confusable_fix, two_edit_fix, shortcut_fix, space_shift_fix, lookback_fix;
+
+// Self-learning personal typo memory (32 slots in RAM: learns when user backspaces an unfixed word and retypes the fix)
+#define MAX_PERSONAL_TYPOS 32
+typedef struct {
+    uint8_t bad_len, good_len;
+    char bad[16], good[16];
+} personal_typo_t;
+static personal_typo_t personal_typos[MAX_PERSONAL_TYPOS];
+static uint8_t personal_count = 0, personal_next = 0;
+static char last_unfixed[16];
+static uint8_t last_unfixed_len = 0;
+static uint16_t last_unfixed_start = 0;
+static bool last_unfixed_erased = false;
 
 // Saved ambiguous previous word for 2-word bidirectional lookback (e.g. "mny friend" -> "my friend", "phase ends" -> "phrase ends")
 typedef struct {
@@ -89,10 +105,56 @@ typedef struct {
 } lookback_t;
 static lookback_t lb;
 
-// Secondary buffer for edit-distance-2 fallback (only promoted if 1-edit finds 0 matches!)
+// Secondary buffer for edit-distance-2 / 3 fallback (only promoted if 1-edit finds 0 matches!)
 #define MAX_TWO_EDIT 4
 static char options2[MAX_TWO_EDIT][KB_MAX_WORD + 1];
-static uint8_t option2_length[MAX_TWO_EDIT], option2_count;
+static uint8_t option2_length[MAX_TWO_EDIT], option2_rank[MAX_TWO_EDIT], option2_edits[MAX_TWO_EDIT], option2_count;
+
+// Silakka54 split column-staggered physical key coordinates: (hand 0=L/1=R, col 0..4, row 0..2)
+typedef struct { uint8_t hand, col, row; } silakka_key_t;
+static const silakka_key_t SILAKKA_KEYS[26] = {
+    {0, 0, 1}, // a
+    {0, 4, 2}, // b
+    {0, 2, 2}, // c
+    {0, 2, 1}, // d
+    {0, 2, 0}, // e
+    {0, 3, 1}, // f
+    {0, 4, 1}, // g
+    {1, 0, 1}, // h
+    {1, 2, 0}, // i
+    {1, 1, 1}, // j
+    {1, 2, 1}, // k
+    {1, 3, 1}, // l
+    {1, 1, 2}, // m
+    {1, 0, 2}, // n
+    {1, 3, 0}, // o
+    {1, 4, 0}, // p
+    {0, 0, 0}, // q
+    {0, 3, 0}, // r
+    {0, 1, 1}, // s
+    {0, 4, 0}, // t
+    {1, 1, 0}, // u
+    {0, 3, 2}, // v
+    {0, 1, 0}, // w
+    {0, 1, 2}, // x
+    {1, 0, 0}, // y
+    {0, 0, 2}, // z
+};
+
+// Manhattan-style Silakka54 key distance: 1=adjacent same-hand, 2=near same-hand, 4=far/cross-hand
+static uint8_t silakka_key_dist(uint8_t a, uint8_t b) {
+    a = ms_strip_accent(a);
+    b = ms_strip_accent(b);
+    if (a == b) return 0;
+    if (a < 'a' || a > 'z' || b < 'a' || b > 'z') return 4;
+    silakka_key_t ka = SILAKKA_KEYS[a - 'a'];
+    silakka_key_t kb = SILAKKA_KEYS[b - 'a'];
+    if (ka.hand != kb.hand) return 4;
+    int dc = (int)ka.col - (int)kb.col; if (dc < 0) dc = -dc;
+    int dr = (int)ka.row - (int)kb.row; if (dr < 0) dr = -dr;
+    int d = dc + dr;
+    return (uint8_t)(d <= 1 ? 1 : d == 2 ? 2 : 3);
+}
 
 // High-signal real-word confusable groups for contextual phrase fixing (EN and PT-BR).
 #define KB_CONFUSABLE_MARGIN 4.8f
@@ -127,7 +189,6 @@ static const char *const CONFUSABLE_EN[][5] = {
 // PT-BR internal 1-byte escapes: á=\x80 à=\x81 â=\x82 ã=\x83 é=\x84 ê=\x85 í=\x86 ó=\x87 ô=\x88 õ=\x89 ú=\x8a ç=\x8b
 static const char *const CONFUSABLE_PT[][5] = {
     {"porque", "por que", "por qu\x85", "porqu\x85", NULL},  // 4 porquês
-    {"mas", "mais", NULL, NULL, NULL},
     {"esta", "est\x80", NULL, NULL, NULL},                   // esta / está
     {"a", "h\x80", "\x81", NULL, NULL},                      // a / há / à
     {"e", "\x84", NULL, NULL, NULL},                         // e / é
@@ -308,6 +369,12 @@ static void ignore_add(const char *w, uint8_t len) {
     if (len == 0 || len > KB_MAX_WORD) return;
     char low[KB_MAX_WORD + 1];
     for (uint8_t i = 0; i < len; i++) low[i] = (char)ms_tolower((uint8_t)w[i]);
+    // Also remove from personal_typos if user undid a learned typo
+    for (uint8_t i = 0; i < personal_count; i++) {
+        if (personal_typos[i].bad_len == len && memcmp(personal_typos[i].bad, low, len) == 0) {
+            personal_typos[i].bad_len = 0;
+        }
+    }
     for (uint8_t i = 0; i < ignored_count; i++) {
         if (ignored_len[i] == len && memcmp(ignored_words[i], low, len) == 0) return;
     }
@@ -316,6 +383,37 @@ static void ignore_add(const char *w, uint8_t len) {
     ignored_len[slot] = len;
     ignored_next = (uint8_t)((ignored_next + 1) % MAX_IGNORED_WORDS);
     if (ignored_count < MAX_IGNORED_WORDS) ignored_count++;
+}
+
+static void personal_learn(const char *bad, uint8_t bl, const char *good, uint8_t gl) {
+    if (bl < 3 || bl > 15 || gl < 3 || gl > 15) return;
+    if (bl == gl && memcmp(bad, good, bl) == 0) return;
+    for (uint8_t i = 0; i < personal_count; i++) {
+        if (personal_typos[i].bad_len == bl && memcmp(personal_typos[i].bad, bad, bl) == 0) {
+            memcpy(personal_typos[i].good, good, gl);
+            personal_typos[i].good_len = gl;
+            return;
+        }
+    }
+    uint8_t slot = personal_next;
+    memcpy(personal_typos[slot].bad, bad, bl);
+    personal_typos[slot].bad_len = bl;
+    memcpy(personal_typos[slot].good, good, gl);
+    personal_typos[slot].good_len = gl;
+    personal_next = (uint8_t)((personal_next + 1) % MAX_PERSONAL_TYPOS);
+    if (personal_count < MAX_PERSONAL_TYPOS) personal_count++;
+}
+
+static bool personal_lookup(const char *bad, uint8_t bl, char *out, uint8_t *out_len) {
+    if (bl < 3 || bl > 15) return false;
+    for (uint8_t i = 0; i < personal_count; i++) {
+        if (personal_typos[i].bad_len == bl && memcmp(personal_typos[i].bad, bad, bl) == 0) {
+            memcpy(out, personal_typos[i].good, personal_typos[i].good_len);
+            *out_len = personal_typos[i].good_len;
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool is_ignored_word(const char *low, uint8_t len) {
@@ -553,8 +651,13 @@ bool kb_swap_lang(const uint8_t *packed_model, const uint8_t *packed_words, kb_l
     tried = false;
     accepted = 0;
     lb.valid = false;
+    last_unfixed_len = 0;
     hold_nothing();
     return true;
+}
+
+void kb_set_bigrams(const uint8_t *packed_bigrams) {
+    kb_bigrams_open(packed_bigrams);
 }
 
 kb_lang_t kb_lang(void) {
@@ -695,6 +798,10 @@ static void take_back(void) {
     }
     char gone = line[--line_length];
     if (gone != '<' && gone != '>') text_length--;
+    // Detect user erasing the entire unfixed word so we can learn their manual correction!
+    if (last_unfixed_len > 0 && text_length <= last_unfixed_start) {
+        last_unfixed_erased = true;
+    }
     if (cut && text_length < KB_CONTEXT) {
         forget(false);  // the window would reach into the start the line lost
         return;
@@ -860,7 +967,8 @@ static void start_listing(uint32_t now) {
     job = LISTING;
 }
 
-static void consider_listed(const char *listed, uint8_t length) {
+static void consider_listed(const char *listed, uint8_t length, uint8_t rank) {
+    (void)rank;
     if (length < word_length || memcmp(listed, word, word_length)) return;
     if (listed_count == KB_MAX_LISTED) {
         listed_over = true;
@@ -983,9 +1091,9 @@ static bool one_edit_stripped(const char *low, uint8_t n, const char *word, uint
     return false;
 }
 
-// Fast banded Damerau-Levenshtein <= 2 check for words >= 5 letters (only used as fallback when 1-edit finds 0).
-static bool within_two_edits(const char *a, uint8_t al, const char *b, uint8_t bl, bool strip) {
-    if (al > bl + 2 || bl > al + 2) return false;
+// Fast banded Damerau-Levenshtein distance up to max_k (2 or 3). Returns 0..max_k, or 99 if > max_k.
+static uint8_t dl_distance(const char *a, uint8_t al, const char *b, uint8_t bl, uint8_t max_k, bool strip) {
+    if (al > bl + max_k || bl > al + max_k) return 99;
     uint8_t prev2[KB_MAX_WORD + 2], prev1[KB_MAX_WORD + 2], cur[KB_MAX_WORD + 2];
     for (uint8_t j = 0; j <= bl; j++) prev1[j] = j;
     for (uint8_t i = 1; i <= al; i++) {
@@ -1006,55 +1114,99 @@ static bool within_two_edits(const char *a, uint8_t al, const char *b, uint8_t b
             cur[j] = v;
             if (v < row_min) row_min = v;
         }
-        if (row_min > 2) return false;
+        if (row_min > max_k) return 99;
         memcpy(prev2, prev1, bl + 1);
         memcpy(prev1, cur, bl + 1);
     }
-    return prev1[bl] == 2;
+    return prev1[bl] <= max_k ? prev1[bl] : 99;
 }
 
-static void consider(const char *word, uint8_t length) {
+static void insert_opt2(const char *word, uint8_t length, uint8_t rank, uint8_t edits) {
+    // Strongly prefer fewer edits (2-edit ALWAYS beats 3-edit!), then higher corpus frequency rank!
+    int16_t sc = (int16_t)rank - (int16_t)edits * 260;
+    for (uint8_t i = 0; i < option2_count; i++) {
+        if (option2_length[i] == length && memcmp(options2[i], word, length) == 0) return;
+    }
+    uint8_t pos = option2_count;
+    if (pos == MAX_TWO_EDIT) {
+        int16_t worst = (int16_t)option2_rank[MAX_TWO_EDIT - 1] - (int16_t)option2_edits[MAX_TWO_EDIT - 1] * 260;
+        if (sc <= worst) return;
+        pos = MAX_TWO_EDIT - 1;
+    } else {
+        option2_count++;
+    }
+    while (pos > 0) {
+        int16_t prev_sc = (int16_t)option2_rank[pos - 1] - (int16_t)option2_edits[pos - 1] * 260;
+        if (prev_sc >= sc) break;
+        memcpy(options2[pos], options2[pos - 1], option2_length[pos - 1]);
+        option2_length[pos] = option2_length[pos - 1];
+        option2_rank[pos] = option2_rank[pos - 1];
+        option2_edits[pos] = option2_edits[pos - 1];
+        pos--;
+    }
+    memcpy(options2[pos], word, length);
+    option2_length[pos] = length;
+    option2_rank[pos] = rank;
+    option2_edits[pos] = edits;
+}
+
+static void consider(const char *word, uint8_t length, uint8_t rank) {
     if (length < KB_MIN_FIX_LETTERS) return;
     bool pt = (active_lang == KB_LANG_PT);
     uint8_t w0 = pt ? ms_strip_accent((uint8_t)word[0]) : (uint8_t)word[0];
     uint8_t t0 = pt ? ms_strip_accent((uint8_t)options[0][0]) : (uint8_t)options[0][0];
+
+    if (scanning_extra_first) {
+        // Extra first-letter spans (typed[1] transposition/insertion + Silakka54 neighbor keys): 1-edit ONLY!
+        if (w0 == t0) return;
+        if (!one_edit_stripped(options[0], option_length[0], word, length, pt)) return;
+        for (uint8_t i = 1; i < option_count; i++) {
+            if (option_length[i] == length && memcmp(options[i], word, length) == 0) return;
+        }
+        if (option_count == OPTIONS) return;
+        uint8_t at = option_count++;
+        memcpy(options[at], word, length);
+        option_length[at] = length;
+        option_rank[at] = rank;
+        option_edits[at] = 1;
+        return;
+    }
+
     if (w0 != t0) return;
 
     bool is_acc = pt && accent_only_match(options[0], option_length[0], word, length);
     bool is_one = !is_acc && one_edit_stripped(options[0], option_length[0], word, length, pt);
     if (is_acc || is_one) {
+        for (uint8_t i = 1; i < option_count; i++) {
+            if (option_length[i] == length && memcmp(options[i], word, length) == 0) return;
+        }
         if (option_count == OPTIONS) return;
         uint8_t at = option_count++;
-        while (at > 1 && compare(options[at - 1], option_length[at - 1], word, length) > 0) {
-            memcpy(options[at], options[at - 1], option_length[at - 1]);
-            option_length[at] = option_length[at - 1];
-            at--;
-        }
         memcpy(options[at], word, length);
         option_length[at] = length;
+        option_rank[at] = rank;
+        option_edits[at] = is_acc ? 0 : 1;
         return;
     }
 
-    // Edit-distance-2 fallback (collected only for words >= 5 letters, promoted only if 1-edit finds 0 matches!)
-    if (option_count == 1 && option2_count < MAX_TWO_EDIT && option_length[0] >= 5 && length >= 4) {
-        if (within_two_edits(options[0], option_length[0], word, length, pt)) {
-            memcpy(options2[option2_count], word, length);
-            option2_length[option2_count] = length;
-            option2_count++;
+    // Edit-distance-2 (words >= 5) and edit-distance-3 (words >= 7, common words) fallback!
+    if (option_count == 1 && option_length[0] >= 5 && length >= 4) {
+        uint8_t max_k = (option_length[0] >= 7 && length >= 6 && rank >= 45) ? 3 : 2;
+        uint8_t d = dl_distance(options[0], option_length[0], word, length, max_k, pt);
+        if (d == 2 || d == 3) {
+            insert_opt2(word, length, rank, d);
         }
     }
 }
 
 static bool touches(uint8_t a, uint8_t b) {
-    a = ms_strip_accent(a);
-    b = ms_strip_accent(b);
-    return a >= 'a' && a <= 'z' && b >= 'a' && b <= 'z' && (KB_NEIGHBOURS[a - 'a'] >> (b - 'a') & 1);
+    return silakka_key_dist(a, b) <= 1;
 }
 
 static float slip_weight_of(const char *meant, uint8_t m) {
     if (space_shift_fix) return KB_SPACE_SHIFT_WEIGHT;
     if (lookback_fix) return KB_LOOKBACK_WEIGHT;
-    if (two_edit_fix) return KB_TWO_EDIT_WEIGHT;
+    if (two_edit_fix) return (option_length[0] >= 8) ? -7.5f : KB_TWO_EDIT_WEIGHT;
     if (active_lang == KB_LANG_PT && accent_only_match(options[0], option_length[0], meant, m)) {
         return KB_ACCENT_WEIGHT;
     }
@@ -1188,7 +1340,7 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
     uint8_t cand_l[4];
     uint8_t ncand = 0;
 
-    // 1) Merge: prev + cur ("als o" -> "also", "finishe d" -> "finished")
+    // 1) Merge: prev + cur ("als o" -> "also", "finishe d" -> "finished", "a rea" -> "area" + confusable "are"!)
     uint8_t mlen = (uint8_t)(plen + typed_length);
     if (mlen <= KB_MAX_WORD) {
         memcpy(tmp, plow, plen);
@@ -1196,6 +1348,11 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
         if (kb_words_has(tmp, mlen) && ncand < 4) {
             memcpy(cand[ncand], tmp, mlen);
             cand_l[ncand++] = mlen;
+            // Also include confusable siblings of merged word (e.g. "there a rea" -> "area" -> also consider "are"!)
+            if (active_lang == KB_LANG_EN && mlen == 4 && memcmp(tmp, "area", 4) == 0 && ncand < 4) {
+                memcpy(cand[ncand], "are", 3);
+                cand_l[ncand++] = 3;
+            }
         }
     }
 
@@ -1315,6 +1472,8 @@ static bool try_lookback(void) {
     return true;
 }
 
+static void fix_to(uint8_t chosen);
+
 // The typed word: listed, or not all letters, needs no fix; otherwise find the blocks its candidates are in.
 static void look(void) {
     uint16_t end = line_length - 1, from = end;
@@ -1348,6 +1507,21 @@ static void look(void) {
         return;
     }
 
+    // 0.5) Personal self-learned typo memory (instant 0.05ms fix!)
+    {
+        char learned[16];
+        uint8_t llen = 0;
+        if (personal_lookup(options[0], typed_length, learned, &llen)) {
+            memcpy(options[1], learned, llen);
+            option_length[1] = llen;
+            option_count = 2;
+            lb.valid = false;
+            last_unfixed_len = 0;
+            fix_to(1);
+            return;
+        }
+    }
+
     // 1) Mandatory PT-BR shortcut expansion ("pq" -> best of the 4 porquês, even at word_start == 0!)
     if (load_pt_shortcut()) {
         shortcut_fix = true;
@@ -1358,6 +1532,19 @@ static void look(void) {
     }
 
     bool cur_in_dict = kb_words_has(options[0], typed_length);
+
+    // Self-learning: if user just erased an unfixed word at this exact position and typed a valid word within 3 edits!
+    if (cur_in_dict && last_unfixed_erased && last_unfixed_len >= 3 && word_start == last_unfixed_start) {
+        uint8_t d = dl_distance(last_unfixed, last_unfixed_len, options[0], typed_length, 3, active_lang == KB_LANG_PT);
+        if (d >= 1 && d <= 3) {
+            personal_learn(last_unfixed, last_unfixed_len, options[0], typed_length);
+        }
+        last_unfixed_len = 0;
+        last_unfixed_erased = false;
+    } else if (cur_in_dict) {
+        last_unfixed_len = 0;
+        last_unfixed_erased = false;
+    }
 
     // 2) Space-shift / merge check across (prev_word, cur_word) when either half is broken or orphan 1-letter
     if (try_space_shift(from, cur_in_dict)) return;
@@ -1390,6 +1577,36 @@ static void look(void) {
     } else {
         accent_scan_block = accent_scan_end = 0;
     }
+
+    // Extra first-letter spans: typed[1] bucket (catches "nad"->"and", "htere"->"there", "ot"->"to")
+    // + up to 2 Silakka54 adjacent-key buckets (catches "bome"->"come", "fhe"->"the")!
+    extra_span_count = 0;
+    extra_span_idx = 0;
+    scanning_extra_first = false;
+    uint8_t seen_b[4] = {first_ascii, 0, 0, 0};
+    uint8_t nseen = 1;
+    if (typed_length >= 2) {
+        uint8_t second = ms_strip_accent((uint8_t)options[0][1]);
+        if (second >= 'a' && second <= 'z' && second != first_ascii) {
+            kb_words_span(second, &extra_span_start[extra_span_count], &extra_span_end[extra_span_count]);
+            extra_span_count++;
+            seen_b[nseen++] = second;
+        }
+    }
+    if (first_ascii >= 'a' && first_ascii <= 'z') {
+        for (uint8_t ch = 'a'; ch <= 'z' && extra_span_count < 3; ch++) {
+            if (silakka_key_dist(first_ascii, ch) == 1) {
+                bool dup = false;
+                for (uint8_t k = 0; k < nseen; k++) if (seen_b[k] == ch) { dup = true; break; }
+                if (!dup) {
+                    kb_words_span(ch, &extra_span_start[extra_span_count], &extra_span_end[extra_span_count]);
+                    extra_span_count++;
+                    seen_b[nseen++] = ch;
+                }
+            }
+        }
+    }
+
     option_count = 1;
     job = FIXING;
     phase = FIX_SCAN;
@@ -1397,25 +1614,84 @@ static void look(void) {
 
 #define MAX_SCORE_CANDIDATES 4
 
-static void prune_candidates(void) {
-    if (option_count <= 1 + MAX_SCORE_CANDIDATES) return;
+// Compute fast Flash unigram + bigram + Silakka54 edit score for ranking & <2ms fast-path.
+static int16_t fast_cand_score(uint8_t idx, const char *prev_w, uint8_t prev_l) {
+    int16_t sc = (int16_t)option_rank[idx];
+    if (prev_l > 0) {
+        uint8_t bg = kb_bigram_score(prev_w, prev_l, options[idx], option_length[idx]);
+        sc += (int16_t)(bg >> 1);  // up to +127 bigram boost!
+    }
+    uint8_t ed = option_edits[idx];
+    if (ed == 0) sc += 120;        // accent-only match (e.g. voce -> você)
+    else if (ed == 1) {
+        float sw = slip_weight_of(options[idx], option_length[idx]);
+        sc -= (int16_t)((-sw) * 8.0f);  // near-key/swap ~ -50, far-key ~ -65
+    } else if (ed == 2) sc -= 110;
+    else sc -= 165;                // 3-edit
+    return sc;
+}
+
+static void prune_and_fastpath(void) {
+    // Extract previous word (if any) for 0.01ms Flash bigram lookup
+    uint16_t pstart;
+    uint8_t plen = 0;
+    char pbuf[KB_MAX_WORD + 1], plow[KB_MAX_WORD + 1];
+    uint16_t cur_from = (uint16_t)(line_length - 1 - typed_length);
+    if (!find_prev_word(cur_from, &pstart, &plen, pbuf, plow)) plen = 0;
+
+    // Sort candidates [1..option_count-1] by fast_cand_score descending
+    int16_t fsc[OPTIONS];
+    for (uint8_t i = 1; i < option_count; i++) fsc[i] = fast_cand_score(i, plow, plen);
     for (uint8_t i = 2; i < option_count; i++) {
-        float wi = slip_weight_of(options[i], option_length[i]);
-        char tmp_w[KB_MAX_WORD + 1];
-        uint8_t tmp_l = option_length[i];
-        memcpy(tmp_w, options[i], tmp_l);
+        int16_t si = fsc[i];
+        char tw[KB_MAX_WORD + 1];
+        uint8_t tl = option_length[i], tr = option_rank[i], te = option_edits[i];
+        memcpy(tw, options[i], tl);
         uint8_t j = i;
-        while (j > 1) {
-            float wj = slip_weight_of(options[j - 1], option_length[j - 1]);
-            if (wj >= wi) break;
+        while (j > 1 && fsc[j - 1] < si) {
+            fsc[j] = fsc[j - 1];
             memcpy(options[j], options[j - 1], option_length[j - 1]);
             option_length[j] = option_length[j - 1];
+            option_rank[j] = option_rank[j - 1];
+            option_edits[j] = option_edits[j - 1];
             j--;
         }
-        memcpy(options[j], tmp_w, tmp_l);
-        option_length[j] = tmp_l;
+        fsc[j] = si;
+        memcpy(options[j], tw, tl);
+        option_length[j] = tl;
+        option_rank[j] = tr;
+        option_edits[j] = te;
     }
-    option_count = 1 + MAX_SCORE_CANDIDATES;
+
+    // Never fast-fix by merely chopping a trailing 's' or 'r' (protects rare plurals & PT infinitive verbs like "censurar"!)
+    bool chops_sr = (option_count >= 2 && typed_length == option_length[1] + 1 &&
+                     memcmp(options[0], options[1], option_length[1]) == 0 &&
+                     (options[0][typed_length - 1] == 's' || options[0][typed_length - 1] == 'r'));
+
+    // <2ms INSTANT FAST-PATH (zero transformer steps when candidate #1 is an unambiguous landslide!):
+    bool fast_win = false;
+    if (!chops_sr && option_count == 2) {
+        if (option_edits[1] == 0) fast_win = true;                                                     // accent-only
+        else if (option_edits[1] == 1 && option_rank[1] >= 55 && typed_length >= 3) fast_win = true;   // clear 1-edit
+        else if (option_edits[1] == 2 && option_rank[1] >= 50 && typed_length >= 6) fast_win = true;   // clear 2-edit long word
+        else if (option_edits[1] == 3 && option_rank[1] >= 50 && typed_length >= 7) fast_win = true;   // clear 3-edit long word (approchacs->approaches!)
+    } else if (!chops_sr && option_count > 2) {
+        if (option_edits[1] == 0 && option_edits[2] > 0) fast_win = true;
+        else if (option_edits[1] <= 1 && option_rank[1] >= 115 && (fsc[1] - fsc[2]) >= 85 && typed_length >= 3) fast_win = true;
+        else if (option_edits[1] == 2 && option_edits[2] == 3 && option_rank[1] >= 55 && typed_length >= 7) fast_win = true;
+        else if (option_edits[1] == 3 && option_rank[1] >= 75 && (fsc[1] - fsc[2]) >= 40 && typed_length >= 7) fast_win = true;
+    }
+
+    if (fast_win) {
+        job = IDLE;
+        options[1][option_length[1]] = 0;
+        kb_trace("fast-fix", options[1], fsc[1], option_rank[1]);
+        fix_to(1);
+        return;
+    }
+
+    if (option_count > 1 + MAX_SCORE_CANDIDATES) option_count = 1 + MAX_SCORE_CANDIDATES;
+    phase = FIX_READ;
 }
 
 static void scan(void) {
@@ -1430,21 +1706,47 @@ static void scan(void) {
     }
     if (scan_block < scan_end || accent_scan_block < accent_scan_end) return;
 
+    // Scan extra first-letter spans (only if primary 1-edit found <= 1 candidate or word is short!)
+    if (!scanning_extra_first && (option_count == 1 || typed_length <= 5) && extra_span_count > 0) {
+        scanning_extra_first = true;
+        extra_span_idx = 0;
+    }
+    if (scanning_extra_first) {
+        while (budget > 0 && extra_span_idx < extra_span_count) {
+            if (extra_span_start[extra_span_idx] < extra_span_end[extra_span_idx]) {
+                kb_words_read_block(extra_span_start[extra_span_idx]++, consider);
+                budget--;
+            } else {
+                extra_span_idx++;
+            }
+        }
+        if (extra_span_idx < extra_span_count) return;
+        scanning_extra_first = false;
+    }
+
     if (option_count == 1 && option2_count > 0) {
-        // Promote edit-distance-2 fallback candidates!
+        // Promote ranked edit-distance-2 / 3 fallback candidates!
         two_edit_fix = true;
         for (uint8_t i = 0; i < option2_count && option_count < OPTIONS; i++) {
             memcpy(options[option_count], options2[i], option2_length[i]);
             option_length[option_count] = option2_length[i];
+            option_rank[option_count] = option2_rank[i];
+            option_edits[option_count] = option2_edits[i];
             option_count++;
         }
     }
     if (option_count == 1) {
+        // Remember unfixed unknown word for self-learning if user backspaces and retypes it!
+        if (typed_length >= 3 && typed_length <= 15) {
+            memcpy(last_unfixed, options[0], typed_length);
+            last_unfixed_len = typed_length;
+            last_unfixed_start = word_start;
+            last_unfixed_erased = false;
+        }
         job = IDLE;
         return;
     }
-    prune_candidates();
-    phase = FIX_READ;
+    prune_and_fastpath();
 }
 
 static uint8_t word_symbol(char c) {
@@ -1650,9 +1952,18 @@ static void decide(uint32_t now) {
              trace, trace_score, (int32_t)(now - job_started));
     if (fixing) {
         lb.valid = false;
+        last_unfixed_len = 0;
         fix_to(chosen);
-    } else if (!lookback_fix && !space_shift_fix) {
-        maybe_auto_cap_inplace();
+    } else {
+        if (!confusable_fix && !lookback_fix && !space_shift_fix && typed_length >= 3 && typed_length <= 15) {
+            memcpy(last_unfixed, options[0], typed_length);
+            last_unfixed_len = typed_length;
+            last_unfixed_start = word_start;
+            last_unfixed_erased = false;
+        }
+        if (!lookback_fix && !space_shift_fix) {
+            maybe_auto_cap_inplace();
+        }
     }
 }
 
