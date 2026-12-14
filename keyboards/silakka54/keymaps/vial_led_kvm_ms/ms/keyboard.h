@@ -52,6 +52,7 @@ typedef struct {
     kb_out_kind_t kind;
     uint8_t count;
     char text[KB_MAX_TEXT + 1];
+    char orig[KB_MAX_TEXT + 1];  // original text replaced by a fix (for 1-tap Backspace undo + ignore)
 } kb_out_t;
 
 typedef enum { KB_LANG_EN = 0, KB_LANG_PT = 1 } kb_lang_t;
@@ -83,6 +84,10 @@ kb_verdict_t kb_key_other(uint32_t now);  // arrows, shortcuts, anything that mo
 
 // The keyboard typed Enter itself (a report it types out): the next line starts known.
 void kb_new_line(void);
+
+// Undo the most recent fix: restore `orig_text` into the line buffer (replacing `fixed_len` chars)
+// and add the original word to the session ignore list so it won't be autocorrected again.
+void kb_undo_last_fix(const char *orig_text, uint8_t fixed_len);
 
 // One small piece of work (at most one model step). Call it often between keys.
 void kb_work(uint32_t now);

@@ -86,6 +86,7 @@ typedef enum {
     EVT_SET_PT,
     EVT_SET_OFF,
     EVT_STAT,
+    EVT_UNDO_FIX,
 } ms_evt_kind_t;
 
 typedef struct {
@@ -105,6 +106,7 @@ typedef struct {
     uint8_t bspc;
     uint32_t fix_seq;
     char text[KB_MAX_TEXT + 1];
+    char orig[KB_MAX_TEXT + 1];
 } ms_fix_msg_t;
 
 #define OUT_Q_SIZE 8
@@ -112,6 +114,17 @@ typedef struct {
 static ms_fix_msg_t out_q[OUT_Q_SIZE];
 static volatile uint8_t out_head = 0;  // written by Core 1
 static volatile uint8_t out_tail = 0;  // written by Core 0
+
+// 1-tap Backspace undo state on Core 0 + Core0->Core1 mailbox
+#define UNDO_FIX_WINDOW_MS 3500u
+static bool undo_valid = false;
+static uint32_t undo_at = 0;
+static uint8_t undo_bspc_len = 0;
+static uint8_t undo_fixed_len = 0;
+static char undo_orig_full[KB_MAX_TEXT + MAX_TAIL_CHARS + 2];
+static char undo_orig_base[KB_MAX_TEXT + 1];
+static char undo_mb_orig[KB_MAX_TEXT + 1];
+static volatile uint8_t undo_mb_fixed_len = 0;
 
 // Active profile state (0=AUTO, 1=EN, 2=PT-BR, 3=OFF) and current language (KB_LANG_EN / KB_LANG_PT)
 typedef enum { PROF_AUTO = 0, PROF_EN = 1, PROF_PT = 2, PROF_OFF = 3 } ms_profile_t;
@@ -194,6 +207,8 @@ static void core1_flush_outputs(uint32_t fix_seq) {
                 out_q[h].fix_seq = fix_seq;
                 strncpy(out_q[h].text, out.text, KB_MAX_TEXT);
                 out_q[h].text[KB_MAX_TEXT] = 0;
+                strncpy(out_q[h].orig, out.orig, KB_MAX_TEXT);
+                out_q[h].orig[KB_MAX_TEXT] = 0;
                 __dmb();
                 out_head = next_h;
             }
@@ -323,6 +338,10 @@ void ms_core1_entry(void) {
                     break;
                 case EVT_STAT:
                     core1_run_stat();
+                    break;
+                case EVT_UNDO_FIX:
+                    __dmb();
+                    kb_undo_last_fix(undo_mb_orig, undo_mb_fixed_len);
                     break;
             }
             core1_flush_outputs(active_fix_seq);
@@ -580,6 +599,33 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         return true;
     }
 
+    if (kc == KC_BSPC && !(mods & ~MOD_MASK_SHIFT) && !caps_active &&
+        undo_valid && timer_elapsed32(undo_at) <= UNDO_FIX_WINDOW_MS) {
+        undo_valid = false;
+        pending_dead = DEAD_NONE;
+
+        uint8_t saved_mods = get_mods();
+        uint8_t saved_weak = get_weak_mods();
+        clear_mods();
+        clear_weak_mods();
+        send_keyboard_report();
+
+        for (uint8_t i = 0; i < undo_bspc_len; i++) tap_code_delay(KC_BSPC, KVM_KEY_DELAY_MS);
+        send_abnt2_text(undo_orig_full);
+
+        set_mods(saved_mods);
+        set_weak_mods(saved_weak);
+        send_keyboard_report();
+
+        memcpy(undo_mb_orig, undo_orig_base, sizeof undo_mb_orig);
+        undo_mb_fixed_len = undo_fixed_len;
+        __dmb();
+        record_seq(0, false);
+        push_evt(EVT_UNDO_FIX, 0, core0_seq, now);
+        return false;  // swallow this 1 Backspace; next Backspace deletes normally!
+    }
+    undo_valid = false;
+
     if (kc == KC_ENT) {
         record_seq(0, false);
         push_evt((mods & ~MOD_MASK_SHIFT) ? EVT_OTHER : EVT_ENTER, 0, core0_seq, now);
@@ -634,6 +680,20 @@ static void emit_fix(const ms_fix_msg_t *msg) {
     for (uint8_t i = 0; i < total_bspc; i++) tap_code_delay(KC_BSPC, KVM_KEY_DELAY_MS);
     send_abnt2_text(msg->text);
     if (delta > 0) send_abnt2_text(tail);
+
+    // Arm 1-tap Backspace undo window so user can immediately revert + ignore this fix
+    if (msg->orig[0] != 0) {
+        uint8_t flen = (uint8_t)strlen(msg->text);
+        uint8_t olen = (uint8_t)strlen(msg->orig);
+        undo_valid = true;
+        undo_at = timer_read32();
+        undo_fixed_len = flen;
+        undo_bspc_len = (uint8_t)(flen + delta);
+        memcpy(undo_orig_base, msg->orig, olen + 1);
+        memcpy(undo_orig_full, msg->orig, olen);
+        if (delta > 0) memcpy(undo_orig_full + olen, tail, delta);
+        undo_orig_full[olen + delta] = 0;
+    }
 
     set_mods(mods);
     set_weak_mods(weak);

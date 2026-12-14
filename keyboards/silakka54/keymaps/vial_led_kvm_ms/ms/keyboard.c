@@ -298,12 +298,45 @@ __attribute__((weak)) void kb_trace(const char *event, const char *detail, int32
     (void)event, (void)detail, (void)a, (void)b;
 }
 
-static void emit(kb_out_kind_t kind, uint8_t count, const char *out_text) {
+// Session ignore-list: words whose autocorrect fix the user undid via 1-tap Backspace.
+#define MAX_IGNORED_WORDS 16
+static char ignored_words[MAX_IGNORED_WORDS][KB_MAX_WORD + 1];
+static uint8_t ignored_len[MAX_IGNORED_WORDS];
+static uint8_t ignored_count = 0, ignored_next = 0;
+
+static void ignore_add(const char *w, uint8_t len) {
+    if (len == 0 || len > KB_MAX_WORD) return;
+    char low[KB_MAX_WORD + 1];
+    for (uint8_t i = 0; i < len; i++) low[i] = (char)ms_tolower((uint8_t)w[i]);
+    for (uint8_t i = 0; i < ignored_count; i++) {
+        if (ignored_len[i] == len && memcmp(ignored_words[i], low, len) == 0) return;
+    }
+    uint8_t slot = ignored_next;
+    memcpy(ignored_words[slot], low, len);
+    ignored_len[slot] = len;
+    ignored_next = (uint8_t)((ignored_next + 1) % MAX_IGNORED_WORDS);
+    if (ignored_count < MAX_IGNORED_WORDS) ignored_count++;
+}
+
+static bool is_ignored_word(const char *low, uint8_t len) {
+    for (uint8_t i = 0; i < ignored_count; i++) {
+        if (ignored_len[i] == len && memcmp(ignored_words[i], low, len) == 0) return true;
+    }
+    return false;
+}
+
+static void emit_ex(kb_out_kind_t kind, uint8_t count, const char *out_text, const char *orig_text) {
     if (output_count == OUTPUTS) return;  // cannot happen: at most three are queued at once
     kb_out_t *out = &outputs[(output_head + output_count++) % OUTPUTS];
     out->kind = kind, out->count = count;
     strncpy(out->text, out_text ? out_text : "", KB_MAX_TEXT);
     out->text[KB_MAX_TEXT] = 0;
+    strncpy(out->orig, orig_text ? orig_text : "", KB_MAX_TEXT);
+    out->orig[KB_MAX_TEXT] = 0;
+}
+
+static void emit(kb_out_kind_t kind, uint8_t count, const char *out_text) {
+    emit_ex(kind, count, out_text, NULL);
 }
 
 bool kb_output(kb_out_t *out) {
@@ -601,6 +634,35 @@ static void note_key(uint32_t now) {
 
 static bool is_fix_trigger(char c) {
     return c == ' ' || c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':';
+}
+
+void kb_undo_last_fix(const char *orig_text, uint8_t fixed_len) {
+    if (!orig_text || !orig_text[0]) return;
+    abandon();
+    lb.valid = false;
+    uint8_t olen = (uint8_t)strlen(orig_text);
+    uint8_t wlen = olen;
+    if (wlen > 0 && is_fix_trigger(orig_text[wlen - 1])) wlen--;
+    if (wlen > 0) {
+        ignore_add(orig_text, wlen);
+        for (uint8_t i = 0; i < wlen; i++) {
+            if (orig_text[i] == ' ') {
+                if (i > 0) ignore_add(orig_text, i);
+                if (i + 1 < wlen) ignore_add(orig_text + i + 1, (uint8_t)(wlen - i - 1));
+                break;
+            }
+        }
+    }
+    if (known && line_length >= fixed_len && text_length >= fixed_len) {
+        line_length -= fixed_len;
+        if (message_length >= fixed_len) message_length -= fixed_len;
+        text_length -= fixed_len;
+        drop_after(text_length);
+        for (uint8_t i = 0; i < olen; i++) put(orig_text[i]);
+        tried = true;
+    } else {
+        forget(false);
+    }
 }
 
 kb_verdict_t kb_key_char(char c, uint32_t now) {
@@ -1033,12 +1095,15 @@ static float slip_weight_of(const char *meant, uint8_t m) {
 }
 
 static void emit_cap_only(const char *fixed_word, uint8_t length) {
-    char fixed[KB_MAX_TEXT + 1];
+    char fixed[KB_MAX_TEXT + 1], orig[KB_MAX_TEXT + 1];
     memcpy(fixed, fixed_word, length);
     fixed[length] = trigger_char;
     fixed[length + 1] = 0;
+    memcpy(orig, typed, typed_length);
+    orig[typed_length] = trigger_char;
+    orig[typed_length + 1] = 0;
     emit(KB_OUT_BACKSPACE, typed_length + 1, 0);
-    emit(KB_OUT_TEXT, 0, fixed);
+    emit_ex(KB_OUT_TEXT, 0, fixed, orig);
     line_length -= typed_length + 1;
     message_length -= typed_length + 1;
     text_length = word_start;
@@ -1277,6 +1342,12 @@ static void look(void) {
     confusable_fix = false;
     option2_count = 0;
 
+    // 0) Never re-correct a word the user explicitly undid in this session!
+    if (is_ignored_word(options[0], typed_length)) {
+        lb.valid = false;
+        return;
+    }
+
     // 1) Mandatory PT-BR shortcut expansion ("pq" -> best of the 4 porquês, even at word_start == 0!)
     if (load_pt_shortcut()) {
         shortcut_fix = true;
@@ -1455,13 +1526,15 @@ static void recase(char *word, uint8_t length) {
 
 // Replace the typed word and its trigger char (space or punctuation) in the typed capitals.
 static void fix_to(uint8_t chosen) {
-    char fixed[KB_MAX_TEXT + 1];
+    char fixed[KB_MAX_TEXT + 1], orig[KB_MAX_TEXT + 1];
     uint8_t length = option_length[chosen];
     memcpy(fixed, options[chosen], length);
     recase(fixed, length);
     fixed[length] = trigger_char, fixed[length + 1] = 0;
+    memcpy(orig, typed, typed_length);
+    orig[typed_length] = trigger_char, orig[typed_length + 1] = 0;
     emit(KB_OUT_BACKSPACE, typed_length + 1, 0);
-    emit(KB_OUT_TEXT, 0, fixed);
+    emit_ex(KB_OUT_TEXT, 0, fixed, orig);
     line_length -= typed_length + 1;
     message_length -= typed_length + 1;  // the word and its space end the run too: typed after any move, and kept
     text_length = word_start;
