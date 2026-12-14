@@ -7,6 +7,15 @@
 #include "wait.h"
 #include "pico/bootrom.h"
 
+#if defined(SYS_CLK_KHZ) && SYS_CLK_KHZ > 133000
+#    include "hardware/structs/vreg_and_chip_reset.h"
+static void rp2040_bump_vreg_for_overclock(void) {
+    /* Bump core voltage to 1.15V (0x0C) before PLL overclocking. */
+    vreg_and_chip_reset_hw->vreg = (vreg_and_chip_reset_hw->vreg & ~VREG_AND_CHIP_RESET_VREG_VSEL_BITS) | (0x0Cu << VREG_AND_CHIP_RESET_VREG_VSEL_LSB);
+    for (volatile uint32_t d = 0; d < 50000; d++) {}
+}
+#endif
+
 #if !defined(RP2040_BOOTLOADER_DOUBLE_TAP_RESET_LED)
 #    define RP2040_BOOTLOADER_DOUBLE_TAP_RESET_LED_MASK 0U
 #else
@@ -37,6 +46,9 @@ const uint32_t magic_token = 0xCAFEB0BA;
 // populated function pointer tables to the optimized math functions in the
 // bootrom. This function is called just prior to main.
 void __late_init(void) {
+#if defined(SYS_CLK_KHZ) && SYS_CLK_KHZ > 133000
+    rp2040_bump_vreg_for_overclock();
+#endif
     // All clocks have to be enabled before jumping to the bootloader function,
     // otherwise the bootrom will be stuck infinitely.
     clocks_init();
@@ -54,4 +66,8 @@ void __late_init(void) {
     reset_usb_boot(RP2040_BOOTLOADER_DOUBLE_TAP_RESET_LED_MASK, 0U);
 }
 
+#elif defined(SYS_CLK_KHZ) && SYS_CLK_KHZ > 133000
+void __late_init(void) {
+    rp2040_bump_vreg_for_overclock();
+}
 #endif

@@ -162,6 +162,9 @@ static void __no_inline_not_in_flash_func(pico_program_bulk)(uint32_t flash_addr
 
 static int interrupts;
 
+__attribute__((weak)) void rp2040_flash_lockout_enter(void) {}
+__attribute__((weak)) void rp2040_flash_lockout_exit(void) {}
+
 bool backing_store_init(void) {
     bs_dprintf("Init\n");
     memcpy(BOOT2_ROM_RAM, BOOT2_ROM, sizeof(BOOT2_ROM));
@@ -182,9 +185,11 @@ bool backing_store_erase(void) {
     // Ensure the backing size can be cleanly subtracted from the flash size without alignment issues.
     STATIC_ASSERT((WEAR_LEVELING_BACKING_SIZE) % (FLASH_SECTOR_SIZE) == 0, "Backing size must be a multiple of FLASH_SECTOR_SIZE");
 
+    rp2040_flash_lockout_enter();
     interrupts = save_and_disable_interrupts();
     flash_range_erase((WEAR_LEVELING_RP2040_FLASH_BASE), (WEAR_LEVELING_BACKING_SIZE));
     restore_interrupts(interrupts);
+    rp2040_flash_lockout_exit();
 
     bs_dprintf("Backing store erase took %ldms to complete\n", ((long)(timer_read32() - start)));
     return true;
@@ -198,9 +203,11 @@ bool backing_store_write_bulk(uint32_t address, backing_store_int_t *values, siz
     uint32_t offset = (WEAR_LEVELING_RP2040_FLASH_BASE) + address;
     bs_dprintf("Write ");
     wl_dump(offset, values, sizeof(backing_store_int_t) * item_count);
+    rp2040_flash_lockout_enter();
     interrupts = save_and_disable_interrupts();
     pico_program_bulk(offset, values, item_count);
     restore_interrupts(interrupts);
+    rp2040_flash_lockout_exit();
     return true;
 }
 
