@@ -660,6 +660,10 @@ void kb_set_bigrams(const uint8_t *packed_bigrams) {
     kb_bigrams_open(packed_bigrams);
 }
 
+void kb_set_bloom(const uint8_t *packed_bloom) {
+    kb_words_set_bloom(packed_bloom);
+}
+
 kb_lang_t kb_lang(void) {
     return active_lang;
 }

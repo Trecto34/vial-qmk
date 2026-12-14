@@ -9,6 +9,7 @@
 #define AUTO_PAUSE_MS 5000u
 
 static kb_dict_t en_dict, pt_dict;
+static kb_bloom_t en_bloom, pt_bloom;
 static bool ready = false;
 
 static char cur_word[KB_MAX_WORD + 1];
@@ -83,8 +84,8 @@ static int8_t classify_word(const char *w, uint8_t len) {
     // Single-letter ASCII words other than "i" (handled above) are ambiguous ("a", "o", "e")
     if (len == 1) return 0;
 
-    bool in_en = kb_dict_has(&en_dict, w, len);
-    bool in_pt = kb_dict_has(&pt_dict, w, len);
+    bool in_en = kb_dict_has(&en_dict, w, len) || kb_bloom_has(&en_bloom, w, len);
+    bool in_pt = kb_dict_has(&pt_dict, w, len) || kb_bloom_has(&pt_bloom, w, len);
     bool pt_acc = (!in_pt && kb_dict_has_unaccented(&pt_dict, w, len));
 
     // English apostrophe contractions (e.g. "wouldn't", "she's")
@@ -114,6 +115,11 @@ bool lang_auto_init(const uint8_t *packed_en_words, const uint8_t *packed_pt_wor
     ready = kb_dict_open(&en_dict, packed_en_words) && kb_dict_open(&pt_dict, packed_pt_words);
     lang_auto_reset();
     return ready;
+}
+
+void lang_auto_set_blooms(const uint8_t *packed_en_bloom, const uint8_t *packed_pt_bloom) {
+    kb_bloom_open(&en_bloom, packed_en_bloom);
+    kb_bloom_open(&pt_bloom, packed_pt_bloom);
 }
 
 void lang_auto_reset(void) {

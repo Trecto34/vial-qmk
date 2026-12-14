@@ -6,6 +6,7 @@
 #include "symbols.h"
 
 static kb_dict_t active_dict;
+static kb_bloom_t active_bloom;
 
 // Active MKBG sorted bigram table in Flash
 static const uint8_t *bg_entries = NULL;
@@ -207,10 +208,50 @@ bool kb_dict_has_edit1(const kb_dict_t *d, const char *word, uint8_t length) {
     return false;
 }
 
+// --- MKBF Tier-2 validity Bloom filter (0 B RAM, ~3 us O(1) lookup) ---
+
+static uint32_t fnv1a_bytes(const char *s, uint8_t len, uint32_t seed) {
+    uint32_t h = seed;
+    for (uint8_t i = 0; i < len; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 0x01000193u;
+    }
+    return h;
+}
+
+bool kb_bloom_open(kb_bloom_t *b, const uint8_t *packed) {
+    if (!b) return false;
+    b->bits = NULL;
+    b->nbits = 0;
+    b->k = 0;
+    if (!packed || memcmp(packed, "MKBF", 4) != 0) return false;
+    b->nbits = (uint32_t)packed[4] | ((uint32_t)packed[5] << 8) | ((uint32_t)packed[6] << 16) | ((uint32_t)packed[7] << 24);
+    b->k = packed[8];
+    if (!b->nbits || !b->k) return false;
+    b->bits = packed + 12;
+    return true;
+}
+
+bool kb_bloom_has(const kb_bloom_t *b, const char *word, uint8_t length) {
+    if (!b || !b->bits || !b->nbits || !length || length > KB_MAX_WORD) return false;
+    uint32_t h1 = fnv1a_bytes(word, length, 0x811C9DC5u);
+    uint32_t h2 = fnv1a_bytes(word, length, 0x9E3779B9u) | 1u;
+    uint32_t nbits = b->nbits;
+    for (uint8_t i = 0; i < b->k; i++) {
+        uint32_t bit = (h1 + (uint32_t)i * h2) % nbits;
+        if (((b->bits[bit >> 3] >> (bit & 7u)) & 1u) == 0) return false;
+    }
+    return true;
+}
+
 // --- Active global dictionary API ---
 
 bool kb_words_open(const uint8_t *packed) {
     return kb_dict_open(&active_dict, packed);
+}
+
+bool kb_words_set_bloom(const uint8_t *packed_bloom) {
+    return kb_bloom_open(&active_bloom, packed_bloom);
 }
 
 uint8_t kb_words_rank(const char *word, uint8_t length) {
@@ -218,7 +259,7 @@ uint8_t kb_words_rank(const char *word, uint8_t length) {
 }
 
 bool kb_words_has(const char *word, uint8_t length) {
-    return kb_dict_rank(&active_dict, word, length) != 0;
+    return kb_dict_rank(&active_dict, word, length) != 0 || kb_bloom_has(&active_bloom, word, length);
 }
 
 void kb_words_span(uint8_t first, uint16_t *start, uint16_t *end) {

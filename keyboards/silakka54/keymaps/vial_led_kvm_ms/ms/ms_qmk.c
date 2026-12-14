@@ -11,8 +11,8 @@
 #include "model.h"
 #include "symbols.h"
 
-extern const uint8_t ms_model_en_data[], ms_words_en_data[], ms_bigrams_en_data[];
-extern const uint8_t ms_model_pt_data[], ms_words_pt_data[], ms_bigrams_pt_data[];
+extern const uint8_t ms_model_en_data[], ms_words_en_data[], ms_bigrams_en_data[], ms_bloom_en_data[];
+extern const uint8_t ms_model_pt_data[], ms_words_pt_data[], ms_bigrams_pt_data[], ms_bloom_pt_data[];
 extern const uint8_t ms_guard_data[];
 
 // Gaming-safe thresholds (no manual gaming mode/layer needed):
@@ -245,10 +245,12 @@ static __attribute__((noinline)) bool core1_switch_profile(ms_profile_t prof) {
     if (lang == KB_LANG_PT) {
         bool r = kb_open_lang(ms_model_pt_data, ms_words_pt_data, ms_guard_data, KB_LANG_PT);
         kb_set_bigrams(ms_bigrams_pt_data);
+        kb_set_bloom(ms_bloom_pt_data);
         return r;
     }
     bool r = kb_open_lang(ms_model_en_data, ms_words_en_data, ms_guard_data, KB_LANG_EN);
     kb_set_bigrams(ms_bigrams_en_data);
+    kb_set_bloom(ms_bloom_en_data);
     return r;
 }
 
@@ -279,6 +281,7 @@ void ms_core1_entry(void) {
     ms_core1_park_until_go();
 
     lang_auto_init(ms_words_en_data, ms_words_pt_data);
+    lang_auto_set_blooms(ms_bloom_en_data, ms_bloom_pt_data);
     bool ok = core1_switch_profile(PROF_AUTO);
     uint32_t active_fix_seq = 0;
 
@@ -303,8 +306,10 @@ void ms_core1_entry(void) {
                             const uint8_t *m = (want == KB_LANG_PT) ? ms_model_pt_data : ms_model_en_data;
                             const uint8_t *w = (want == KB_LANG_PT) ? ms_words_pt_data : ms_words_en_data;
                             const uint8_t *bg = (want == KB_LANG_PT) ? ms_bigrams_pt_data : ms_bigrams_en_data;
+                            const uint8_t *bl = (want == KB_LANG_PT) ? ms_bloom_pt_data : ms_bloom_en_data;
                             if (kb_swap_lang(m, w, want)) {
                                 kb_set_bigrams(bg);
+                                kb_set_bloom(bl);
                                 active_lang_v = (uint8_t)want;
                                 __dmb();
                             }

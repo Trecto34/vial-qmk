@@ -62,8 +62,9 @@ bool kb_open(const uint8_t *packed_model, const uint8_t *packed_words, const uin
 bool kb_open_lang(const uint8_t *packed_model, const uint8_t *packed_words, const uint8_t *packed_guard, kb_lang_t lang);
 // Swap model + word list in-place while preserving the current typed line (for automatic EN <-> PT-BR switching).
 bool kb_swap_lang(const uint8_t *packed_model, const uint8_t *packed_words, kb_lang_t lang);
-// Attach MKBG Flash bigram table for the active language (optional; enables <2ms instant fast-path).
+// Attach MKBG Flash bigram table & MKBF Tier-2 validity Bloom filter for the active language.
 void kb_set_bigrams(const uint8_t *packed_bigrams);
+void kb_set_bloom(const uint8_t *packed_bloom);
 kb_lang_t kb_lang(void);
 
 // How suggestions reach the screen. Off, every key passes and nothing is typed.
