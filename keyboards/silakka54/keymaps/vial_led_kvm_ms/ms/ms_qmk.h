@@ -15,3 +15,6 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
 
 // Call from housekeeping_task_user().
 void ms_qmk_work(void);
+
+// True when autocorrect is enabled and the active language (auto or manual) is PT-BR.
+bool ms_qmk_is_pt_active(void);

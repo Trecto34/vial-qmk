@@ -7,6 +7,7 @@
 #include "pico/platform.h"
 
 #include "keyboard.h"
+#include "lang_auto.h"
 #include "model.h"
 #include "symbols.h"
 
@@ -112,14 +113,16 @@ static ms_fix_msg_t out_q[OUT_Q_SIZE];
 static volatile uint8_t out_head = 0;  // written by Core 1
 static volatile uint8_t out_tail = 0;  // written by Core 0
 
-// Active profile state (0=EN, 1=PT-BR, 2=OFF)
-typedef enum { PROF_EN = 0, PROF_PT = 1, PROF_OFF = 2 } ms_profile_t;
-static volatile uint8_t active_profile = PROF_EN;
+// Active profile state (0=AUTO, 1=EN, 2=PT-BR, 3=OFF) and current language (KB_LANG_EN / KB_LANG_PT)
+typedef enum { PROF_AUTO = 0, PROF_EN = 1, PROF_PT = 2, PROF_OFF = 3 } ms_profile_t;
+static volatile uint8_t active_profile = PROF_AUTO;
+static volatile uint8_t active_lang_v = KB_LANG_EN;
 
 // Benchmark result mailbox (Core 1 -> Core 0)
 static volatile bool stat_ready = false;
 static volatile uint32_t stat_fast_ms = 0;
-static volatile uint8_t stat_profile = PROF_EN;
+static volatile uint8_t stat_profile = PROF_AUTO;
+static volatile uint8_t stat_lang = KB_LANG_EN;
 
 // Core 0 recent keystroke history for retroactive fix splicing
 typedef struct {
@@ -214,13 +217,17 @@ static bool should_hold_queue_for_fix(void) {
 }
 
 static __attribute__((noinline)) bool core1_switch_profile(ms_profile_t prof) {
+    lang_auto_reset();
     active_profile = (uint8_t)prof;
     __dmb();
     if (prof == PROF_OFF) {
         kb_set_mode(KB_OFF);
         return true;
     }
-    if (prof == PROF_PT) {
+    kb_lang_t lang = (prof == PROF_PT) ? KB_LANG_PT : KB_LANG_EN;
+    active_lang_v = (uint8_t)lang;
+    __dmb();
+    if (lang == KB_LANG_PT) {
         return kb_open_lang(ms_model_pt_data, ms_words_pt_data, ms_guard_data, KB_LANG_PT);
     }
     return kb_open_lang(ms_model_en_data, ms_words_en_data, ms_guard_data, KB_LANG_EN);
@@ -243,6 +250,7 @@ static __attribute__((noinline)) void core1_run_stat(void) {
 
     stat_fast_ms = fast_us / 1000u;
     stat_profile = active_profile;
+    stat_lang = active_lang_v;
     __dmb();
     stat_ready = true;
 }
@@ -251,7 +259,8 @@ void ms_core1_entry(void) {
     __asm__ volatile("cpsid i" ::: "memory");
     ms_core1_park_until_go();
 
-    bool ok = core1_switch_profile(PROF_EN);
+    lang_auto_init(ms_words_en_data, ms_words_pt_data);
+    bool ok = core1_switch_profile(PROF_AUTO);
     uint32_t active_fix_seq = 0;
 
     for (;;) {
@@ -268,22 +277,38 @@ void ms_core1_entry(void) {
 
             switch (ev.kind) {
                 case EVT_CHAR:
+                    if (active_profile == PROF_AUTO) {
+                        kb_lang_t cur = (kb_lang_t)active_lang_v;
+                        kb_lang_t want = lang_auto_on_char(ev.ch, ev.now, cur);
+                        if (want != cur) {
+                            const uint8_t *m = (want == KB_LANG_PT) ? ms_model_pt_data : ms_model_en_data;
+                            const uint8_t *w = (want == KB_LANG_PT) ? ms_words_pt_data : ms_words_en_data;
+                            if (kb_swap_lang(m, w, want)) {
+                                active_lang_v = (uint8_t)want;
+                                __dmb();
+                            }
+                        }
+                    }
                     kb_key_char(ev.ch, ev.now);
                     if (kb_fixing()) active_fix_seq = ev.seq;
                     break;
                 case EVT_BSPC:
+                    lang_auto_backspace();
                     kb_key_backspace(ev.now);
                     break;
                 case EVT_ENTER:
+                    lang_auto_reset();
                     kb_key_enter(ev.now);
                     break;
                 case EVT_OTHER:
+                    lang_auto_reset();
                     kb_key_other(ev.now);
                     break;
                 case EVT_TOGG: {
-                    ms_profile_t next_p = (active_profile == PROF_EN) ? PROF_PT
-                                        : (active_profile == PROF_PT) ? PROF_OFF
-                                                                      : PROF_EN;
+                    ms_profile_t next_p = (active_profile == PROF_AUTO) ? PROF_EN
+                                        : (active_profile == PROF_EN)   ? PROF_PT
+                                        : (active_profile == PROF_PT)   ? PROF_OFF
+                                                                        : PROF_AUTO;
                     ok = core1_switch_profile(next_p);
                     break;
                 }
@@ -637,15 +662,23 @@ void ms_qmk_work(void) {
         clear_weak_mods();
         send_keyboard_report();
 
-        const char *lang_str = (stat_profile == PROF_PT) ? "pt-br" : (stat_profile == PROF_EN) ? "en" : "off";
+        const char *mode_str = (stat_profile == PROF_AUTO)
+                                   ? (stat_lang == KB_LANG_PT ? "auto(pt-br)" : "auto(en)")
+                                   : (stat_profile == PROF_PT)  ? "pt-br"
+                                   : (stat_profile == PROF_EN)  ? "en"
+                                                                : "off";
         send_abnt2_text("makes-sense S1 (core1 240MHz): 64 steps q15=");
         send_abnt2_text(get_u16_str((uint16_t)stat_fast_ms, '0'));
         send_abnt2_text("ms lang=");
-        send_abnt2_text(lang_str);
+        send_abnt2_text(mode_str);
         send_abnt2_text("\n");
 
         set_mods(mods);
         set_weak_mods(weak);
         send_keyboard_report();
     }
+}
+
+bool ms_qmk_is_pt_active(void) {
+    return active_profile != PROF_OFF && active_lang_v == KB_LANG_PT;
 }

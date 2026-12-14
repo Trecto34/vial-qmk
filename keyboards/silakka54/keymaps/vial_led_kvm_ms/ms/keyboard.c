@@ -82,7 +82,7 @@ static char options2[MAX_TWO_EDIT][KB_MAX_WORD + 1];
 static uint8_t option2_length[MAX_TWO_EDIT], option2_count;
 
 // High-signal real-word confusable groups for contextual phrase fixing (EN and PT-BR).
-#define KB_CONFUSABLE_MARGIN 3.4f
+#define KB_CONFUSABLE_MARGIN 4.8f
 #define KB_CONFUSABLE_RUNNER_UP_GAP 1.0f
 #define KB_ACCENT_WEIGHT -1.5f
 #define KB_TWO_EDIT_WEIGHT -9.0f
@@ -390,6 +390,17 @@ bool kb_open_lang(const uint8_t *packed_model, const uint8_t *packed_words, cons
 
 bool kb_open(const uint8_t *packed_model, const uint8_t *packed_words, const uint8_t *packed_guard) {
     return kb_open_lang(packed_model, packed_words, packed_guard, KB_LANG_EN);
+}
+
+bool kb_swap_lang(const uint8_t *packed_model, const uint8_t *packed_words, kb_lang_t lang) {
+    if (lang == active_lang) return true;
+    if (!ms_open(packed_model) || !kb_words_open(packed_words)) return false;
+    active_lang = lang;
+    job = IDLE;
+    tried = false;
+    accepted = 0;
+    hold_nothing();
+    return true;
 }
 
 kb_lang_t kb_lang(void) {

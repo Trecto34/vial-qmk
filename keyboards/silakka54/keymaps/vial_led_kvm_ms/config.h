@@ -7,10 +7,12 @@
 #define VIAL_UNLOCK_COMBO_ROWS { 0, 0 }
 #define VIAL_UNLOCK_COMBO_COLS { 0, 1 }
 
-// RP2040 Zero internal WS2812 LED Configuration
-#define RGBLIGHT_LED_COUNT 1
+// RP2040 Zero internal WS2812 LED Configuration (LED 0 = Left half, LED 1 = Right half)
+#define RGBLIGHT_LED_COUNT 2
+#define RGBLED_SPLIT { 1, 1 }
 #define WS2812_DI_PIN GP16
 #define RGBLIGHT_LAYERS
+#define RGBLIGHT_MAX_LAYERS 16
 #define RGBLIGHT_SPLIT
 
 // KVM (UGREEN 50744) experimental: mouse + midia + NKRO no endpoint compartilhado,

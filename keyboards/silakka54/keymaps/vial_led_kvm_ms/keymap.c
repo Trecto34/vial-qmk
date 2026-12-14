@@ -82,38 +82,47 @@ enum rgb_layers {
     RGB_LAYER_5,
     RGB_LAYER_6,
     RGB_LAYER_7,
+    RGB_LAYER_PT,
     RGB_LAYER_CAPS
 };
 
-// Define lighting layers for the RP2040 LED
+// Dim general brightness (28/255) for layers & Caps; brighter right-only LED (120/255) when PT-BR is active.
+#define LED_DIM_VAL 28
+#define LED_PT_VAL  120
+
+// Define lighting layers for the RP2040 LEDs (LED 0 = Left, LED 1 = Right)
 const rgblight_segment_t PROGMEM rgb_l0[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_OFF});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 0, 0, 0});
 
 const rgblight_segment_t PROGMEM rgb_l1[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_BLUE});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 170, 255, LED_DIM_VAL});  // dim blue
 
 const rgblight_segment_t PROGMEM rgb_l2[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_GREEN});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 85, 255, LED_DIM_VAL});   // dim green
 
 const rgblight_segment_t PROGMEM rgb_l3[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_PURPLE});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 191, 255, LED_DIM_VAL});  // dim purple
 
 const rgblight_segment_t PROGMEM rgb_l4[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_YELLOW});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 43, 255, LED_DIM_VAL});   // dim yellow
 
 const rgblight_segment_t PROGMEM rgb_l5[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_CYAN});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 128, 255, LED_DIM_VAL});  // dim cyan
 
 const rgblight_segment_t PROGMEM rgb_l6[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_PINK});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 234, 255, LED_DIM_VAL});  // dim pink
 
 const rgblight_segment_t PROGMEM rgb_l7[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_WHITE});
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 0, 0, LED_DIM_VAL});      // dim white
+
+// Right half ONLY (index 1, count 1): bright green when Portuguese model is active
+const rgblight_segment_t PROGMEM rgb_pt[] =
+    RGBLIGHT_LAYER_SEGMENTS({1, 1, 85, 255, LED_PT_VAL});
 
 const rgblight_segment_t PROGMEM rgb_caps[] =
-    RGBLIGHT_LAYER_SEGMENTS({0, 1, HSV_RED});    
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 0, 255, LED_DIM_VAL});    // dim red
 
-// The capslock layer has the highest priority
+// Priority order (later wins): layers 0..7 < PT-BR right-side indicator < Caps Lock
 const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(
     rgb_l0,
     rgb_l1,
@@ -123,29 +132,21 @@ const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(
     rgb_l5,
     rgb_l6,
     rgb_l7,
+    rgb_pt,
     rgb_caps
 );
-
-// QMK callback function that runs at the end of the keyboard initialization process
-void keyboard_post_init_user(void) {
-    rgblight_enable_noeeprom();
-    rgblight_layers = my_rgb_layers;
-    ms_qmk_init();
-}
-
-void housekeeping_task_user(void) {
-    ms_qmk_work();
-}
 
 // Global vars
 static uint8_t current_layer = 0;
 static bool caps_lock = false;
 static bool caps_word = false;
+static bool pt_active = false;
 
 static void rgb_render_state(void) {
+    if (!is_keyboard_master()) return;
     bool caps = caps_lock || caps_word;
 
-    // Base layers
+    // Base layers (dimmed across both halves)
     rgblight_set_layer_state(RGB_LAYER_0, current_layer == 0 && !caps);
     rgblight_set_layer_state(RGB_LAYER_1, current_layer == 1 && !caps);
     rgblight_set_layer_state(RGB_LAYER_2, current_layer == 2 && !caps);
@@ -155,8 +156,30 @@ static void rgb_render_state(void) {
     rgblight_set_layer_state(RGB_LAYER_6, current_layer == 6 && !caps);
     rgblight_set_layer_state(RGB_LAYER_7, current_layer == 7 && !caps);
 
+    // Bright right-half indicator when Portuguese model is active
+    rgblight_set_layer_state(RGB_LAYER_PT, pt_active && !caps);
+
     // Caps overrides everything
     rgblight_set_layer_state(RGB_LAYER_CAPS, caps);
+}
+
+// QMK callback function that runs at the end of the keyboard initialization process
+void keyboard_post_init_user(void) {
+    rgblight_enable_noeeprom();
+    rgblight_sethsv_noeeprom(0, 0, 0);
+    rgblight_layers = my_rgb_layers;
+    ms_qmk_init();
+    pt_active = ms_qmk_is_pt_active();
+    rgb_render_state();
+}
+
+void housekeeping_task_user(void) {
+    ms_qmk_work();
+    bool pt_now = ms_qmk_is_pt_active();
+    if (pt_now != pt_active) {
+        pt_active = pt_now;
+        rgb_render_state();
+    }
 }
 
 // Called automatically when Caps Word state changes

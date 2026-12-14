@@ -4,9 +4,14 @@ Built on top of `vial_led_kvm_exp` (Vial, 8 layers, per-layer RP2040-Zero LED, U
 
 ## Highlights
 
-- **Bilingual EN + PT-BR on-device autocorrect:**
-  - **English (`S1`, 169 KB):** adapted from [`makes-sense/keyboard-36kb`](https://huggingface.co/makes-sense/keyboard-36kb) (`variants/curve-S1`), 43-symbol vocab, 15,000-word MKW2 wordlist.
-  - **Brazilian Portuguese (`S1`, 169 KB):** trained from scratch on 40M chars of PT-BR (`val_bpc = 1.508`), 55-symbol vocab (including `ç á à â ã é ê í ó ô õ ú`), 20,000-word clean PT-BR wordlist, and automatic **ABNT2 dead-key accenting** (type `voce tambem` → `você também`, `informacao,` → `informação,`). Model weights & training script: [`Trecto/keyboard-169kb-pt-br`](https://huggingface.co/Trecto/keyboard-169kb-pt-br).
+- **Hands-free Automatic EN ↔ PT-BR Language Detection + Tech Vocabulary:**
+  - Starts in **AUTO** mode at boot: automatically detects English vs Brazilian Portuguese on word 1 using both Flash wordlists + accent/stopword/1-edit cues, swaps the 169 KB active model in SRAM in `~4 ms`, and corrects/accents immediately with zero manual switching.
+  - Phrase hysteresis keeps mid-sentence tech loanwords (*"vou dar push no github do firmware"*) from causing false flips.
+  - **English (`S1+tech`, 169 KB):** fine-tuned from [`makes-sense/keyboard-36kb`](https://huggingface.co/makes-sense/keyboard-36kb) (`variants/curve-S1`) with dev/AI/hardware/Linux/keyboard tech data, 43-symbol vocab, 15,575-word MKW2 wordlist.
+  - **Brazilian Portuguese (`S1+tech`, 169 KB):** trained on 40M chars of PT-BR and fine-tuned with tech vocabulary, 55-symbol vocab (`ç á à â ã é ê í ó ô õ ú`), 20,617-word clean PT-BR+tech wordlist, and automatic **ABNT2 dead-key accenting**. Model weights & script: [`Trecto/keyboard-169kb-pt-br`](https://huggingface.co/Trecto/keyboard-169kb-pt-br).
+- **Split RP2040-Zero LEDs (`RGBLED_SPLIT { 1, 1 }`):**
+  - General layer & Caps Lock brightness reduced to a soft glow (`28/255`).
+  - **Right half LED only (`120/255` green)** lights up whenever the Portuguese model is active (auto-detected or manually locked), synced over TRRS.
 - **Zero typing lag (Core 1 offload + 240 MHz + Q15 SRAM engine):**
   - Pure fixed-point Q15 / block-int16 inference with `int8` KV cache, active model weights copied into SRAM, and an SRAM-resident 32-bit word-packed matmul kernel running on **RP2040 Core 1** via ChibiOS (`RP_CORE1_START`).
   - Core 0 handles USB/matrix scanning with `0.00 ms` stall; Core 1 parks safely in SRAM during Vial EEPROM flash writes.
@@ -28,7 +33,7 @@ Built on top of `vial_led_kvm_exp` (Vial, 8 layers, per-layer RP2040-Zero LED, U
 | KVM Tgl | Alternate between KVM channel 1 and 2 |
 | KVM 1   | Switch to KVM channel 1 |
 | KVM 2   | Switch to KVM channel 2 |
-| MS Tgl  | Cycle autocorrect: **EN → PT-BR → Off** |
+| MS Tgl  | Cycle autocorrect: **AUTO → EN → PT-BR → Off** (starts in AUTO) |
 | MS Stat | Type live Core 1 Q15 vs float benchmark & status |
 | MS EN   | Switch autocorrect directly to **English** |
 | MS PT   | Switch autocorrect directly to **Brazilian Portuguese** |
