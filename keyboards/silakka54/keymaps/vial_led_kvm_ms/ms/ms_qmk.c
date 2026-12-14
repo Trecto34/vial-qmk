@@ -16,8 +16,8 @@ extern const uint8_t ms_model_pt_data[], ms_words_pt_data[];
 extern const uint8_t ms_guard_data[];
 
 // Gaming-safe thresholds (no manual gaming mode/layer needed):
-#define HELD_MS 220
-#define CHORD_MS 90
+#define HELD_MS 320
+#define CHORD_MS 200
 #define KVM_KEY_DELAY_MS 2
 #define MAX_HELD 8
 #define MAX_TAIL_CHARS 14
@@ -583,6 +583,11 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
     if (kc == KC_ENT) {
         record_seq(0, false);
         push_evt((mods & ~MOD_MASK_SHIFT) ? EVT_OTHER : EVT_ENTER, 0, core0_seq, now);
+    } else if ((mods & ~MOD_MASK_SHIFT) == MOD_BIT(KC_RALT) && !caps_active && (kc == KC_W || kc == KC_Q)) {
+        // ABNT2 compact-keyboard AltGr+W = '?', AltGr+Q = '/'
+        char c = (kc == KC_W) ? '?' : '/';
+        record_seq(c, true);
+        push_evt(EVT_CHAR, c, core0_seq, now);
     } else if ((mods & ~MOD_MASK_SHIFT) || caps_active) {
         record_seq(0, false);
         push_evt(EVT_OTHER, 0, core0_seq, now);

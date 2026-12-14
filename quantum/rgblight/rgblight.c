@@ -147,6 +147,10 @@ uint8_t rgblight_led_index(uint8_t index) {
 }
 
 void setrgb(uint8_t r, uint8_t g, uint8_t b, int index) {
+    if (index < rgblight_ranges.clipping_start_pos ||
+        index >= rgblight_ranges.clipping_start_pos + rgblight_ranges.clipping_num_leds) {
+        return;
+    }
     rgblight_driver.set_color(rgblight_led_index(index), r, g, b);
 }
 
@@ -901,6 +905,7 @@ void rgblight_update_sync(rgblight_syncinfo_t *syncinfo, bool write_to_eeprom) {
     if (syncinfo->status.change_flags & RGBLIGHT_STATUS_CHANGE_LAYERS) {
         rgblight_status.enabled_layer_mask = syncinfo->status.enabled_layer_mask;
         deferred_set_layer_state           = true;
+        rgblight_set();
     }
 #    endif
     if (syncinfo->status.change_flags & RGBLIGHT_STATUS_CHANGE_MODE) {
