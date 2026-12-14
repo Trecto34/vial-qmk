@@ -74,7 +74,20 @@ static uint8_t typed_length, option_length[OPTIONS], option_count, order[OPTIONS
 static float option_logp[OPTIONS];
 static uint16_t word_start, scan_block, scan_end;  // word_start: where the typed word starts in `text`
 static uint16_t accent_scan_block, accent_scan_end;
-static bool confusable_fix, two_edit_fix;
+static bool confusable_fix, two_edit_fix, shortcut_fix, space_shift_fix, lookback_fix;
+
+// Saved ambiguous previous word for 2-word bidirectional lookback (e.g. "mny friend" -> "my friend", "phase ends" -> "phrase ends")
+typedef struct {
+    bool valid;
+    bool confusable;
+    uint16_t start;
+    uint8_t typed_len;
+    char typed[KB_MAX_WORD + 1];
+    uint8_t cand_count;  // includes [0] = prev word lowercase, [1..cand_count-1] = top candidates
+    uint8_t cand_len[4];
+    char cand[4][KB_MAX_WORD + 1];
+} lookback_t;
+static lookback_t lb;
 
 // Secondary buffer for edit-distance-2 fallback (only promoted if 1-edit finds 0 matches!)
 #define MAX_TWO_EDIT 4
@@ -86,9 +99,12 @@ static uint8_t option2_length[MAX_TWO_EDIT], option2_count;
 #define KB_CONFUSABLE_RUNNER_UP_GAP 1.0f
 #define KB_ACCENT_WEIGHT -1.5f
 #define KB_TWO_EDIT_WEIGHT -9.0f
+#define KB_SPACE_SHIFT_WEIGHT -4.5f
+#define KB_LOOKBACK_WEIGHT -5.5f
 
 static const char *const CONFUSABLE_EN[][5] = {
     {"tough", "though", "thought", "through", NULL},
+    {"phase", "phrase", NULL, NULL, NULL},
     {"area", "are", NULL, NULL, NULL},
     {"form", "from", NULL, NULL, NULL},
     {"then", "than", NULL, NULL, NULL},
@@ -101,42 +117,145 @@ static const char *const CONFUSABLE_EN[][5] = {
     {"affect", "effect", NULL, NULL, NULL},
     {"weather", "whether", NULL, NULL, NULL},
     {"quiet", "quite", NULL, NULL, NULL},
-    {"to", "too", NULL, NULL, NULL},
-    {"know", "now", NULL, NULL, NULL},
+    {"to", "too", "two", NULL, NULL},
+    {"know", "now", "no", NULL, NULL},
+    {"by", "buy", NULL, NULL, NULL},
+    {"here", "hear", NULL, NULL, NULL},
+    {"want", "went", NULL, NULL, NULL},
 };
 
 // PT-BR internal 1-byte escapes: á=\x80 à=\x81 â=\x82 ã=\x83 é=\x84 ê=\x85 í=\x86 ó=\x87 ô=\x88 õ=\x89 ú=\x8a ç=\x8b
 static const char *const CONFUSABLE_PT[][5] = {
+    {"porque", "por que", "por qu\x85", "porqu\x85", NULL},  // 4 porquês
     {"mas", "mais", NULL, NULL, NULL},
-    {"esta", "est\x80", NULL, NULL, NULL},             // esta / está
-    {"a", "h\x80", "\x81", NULL, NULL},               // a / há / à
-    {"e", "\x84", NULL, NULL, NULL},                  // e / é
-    {"nos", "n\x87s", NULL, NULL, NULL},              // nos / nós
-    {"da", "d\x80", NULL, NULL, NULL},                // da / dá
-    {"por", "p\x88r", NULL, NULL, NULL},              // por / pôr
-    {"tem", "t\x85m", NULL, NULL, NULL},              // tem / têm
-    {"mal", "mau", NULL, NULL, NULL},                 // mal / mau
-    {"sera", "ser\x80", NULL, NULL, NULL},            // sera / será
-    {"pais", "pa\x86s", NULL, NULL, NULL},            // pais / país
-    {"ate", "at\x84", NULL, NULL, NULL},              // ate / até
-    {"duvida", "d\x8avida", NULL, NULL, NULL},        // duvida / dúvida
-    {"publico", "p\x8a""blico", NULL, NULL, NULL},      // publico / público
-    {"numero", "n\x8amero", NULL, NULL, NULL},        // numero / número
-    {"comeco", "come\x8bo", NULL, NULL, NULL},        // comeco / começo
-    {"preco", "pre\x8bo", NULL, NULL, NULL},          // preco / preço
-    {"servico", "servi\x8bo", NULL, NULL, NULL},      // servico / serviço
-    {"historia", "hist\x87ria", NULL, NULL, NULL},    // historia / história
-    {"familia", "fam\x86lia", NULL, NULL, NULL},      // familia / família
-    {"musica", "m\x8asica", NULL, NULL, NULL},        // musica / música
-    {"inicio", "in\x86""cio", NULL, NULL, NULL},      // inicio / início
-    {"pratica", "pr\x80tica", NULL, NULL, NULL},      // pratica / prática
-    {"critica", "cr\x86tica", NULL, NULL, NULL},      // critica / crítica
-    {"politica", "pol\x86tica", NULL, NULL, NULL},    // politica / política
-    {"tecnica", "t\x84""cnica", NULL, NULL, NULL},    // tecnica / técnica
-    {"maquina", "m\x80quina", NULL, NULL, NULL},      // maquina / máquina
-    {"fabrica", "f\x80""brica", NULL, NULL, NULL},    // fabrica / fábrica
-    {"copia", "c\x87pia", NULL, NULL, NULL},          // copia / cópia
+    {"esta", "est\x80", NULL, NULL, NULL},                   // esta / está
+    {"a", "h\x80", "\x81", NULL, NULL},                      // a / há / à
+    {"e", "\x84", NULL, NULL, NULL},                         // e / é
+    {"nos", "n\x87s", NULL, NULL, NULL},                     // nos / nós
+    {"da", "d\x80", NULL, NULL, NULL},                       // da / dá
+    {"por", "p\x88r", NULL, NULL, NULL},                     // por / pôr
+    {"tem", "t\x85m", NULL, NULL, NULL},                     // tem / têm
+    {"vem", "v\x85m", NULL, NULL, NULL},                     // vem / vêm
+    {"pode", "p\x88""de", NULL, NULL, NULL},                 // pode / pôde
+    {"de", "d\x85", NULL, NULL, NULL},                       // de / dê
+    {"se", "s\x85", NULL, NULL, NULL},                       // se / sê
+    {"mal", "mau", NULL, NULL, NULL},                        // mal / mau
+    {"sera", "ser\x80", NULL, NULL, NULL},                   // sera / será
+    {"pais", "pa\x86s", NULL, NULL, NULL},                   // pais / país
+    {"ate", "at\x84", NULL, NULL, NULL},                     // ate / até
+    {"duvida", "d\x8avida", NULL, NULL, NULL},               // duvida / dúvida
+    {"publico", "p\x8a""blico", NULL, NULL, NULL},           // publico / público
+    {"numero", "n\x8amero", NULL, NULL, NULL},               // numero / número
+    {"comeco", "come\x8bo", NULL, NULL, NULL},               // comeco / começo
+    {"preco", "pre\x8bo", NULL, NULL, NULL},                 // preco / preço
+    {"servico", "servi\x8bo", NULL, NULL, NULL},             // servico / serviço
+    {"historia", "hist\x87ria", NULL, NULL, NULL},           // historia / história
+    {"familia", "fam\x86lia", NULL, NULL, NULL},             // familia / família
+    {"musica", "m\x8asica", NULL, NULL, NULL},               // musica / música
+    {"inicio", "in\x86""cio", NULL, NULL, NULL},             // inicio / início
+    {"pratica", "pr\x80tica", NULL, NULL, NULL},             // pratica / prática
+    {"critica", "cr\x86tica", NULL, NULL, NULL},             // critica / crítica
+    {"politica", "pol\x86tica", NULL, NULL, NULL},           // politica / política
+    {"tecnica", "t\x84""cnica", NULL, NULL, NULL},           // tecnica / técnica
+    {"maquina", "m\x80quina", NULL, NULL, NULL},             // maquina / máquina
+    {"fabrica", "f\x80""brica", NULL, NULL, NULL},           // fabrica / fábrica
+    {"copia", "c\x87pia", NULL, NULL, NULL},                 // copia / cópia
 };
+
+// Check if the word immediately before `pos` in `text[]` is a masculine determiner ("o", "um", "esse", "este", "aquele", "meu", "seu").
+static bool prev_is_pt_det(uint16_t pos) {
+    if (pos < 2 || text[pos - 1] != ' ') return false;
+    uint16_t end = (uint16_t)(pos - 1), s = end;
+    while (s > 0 && text[s - 1] != ' ') s--;
+    uint16_t len = (uint16_t)(end - s);
+    static const char *const DETS[] = {"o", "um", "esse", "este", "aquele", "meu", "seu", "do", "no", "pelo"};
+    for (uint8_t i = 0; i < sizeof(DETS) / sizeof(DETS[0]); i++) {
+        if (strlen(DETS[i]) == len && memcmp(text + s, DETS[i], len) == 0) return true;
+    }
+    return false;
+}
+
+// Mandatory PT-BR shortcut expansions ("pq" -> exact right one of the 4 porquês!)
+static bool load_pt_shortcut(void) {
+    if (active_lang != KB_LANG_PT) return false;
+    if (typed_length == 2 && options[0][0] == 'p' && options[0][1] == 'q') {
+        option_count = 1;
+        // 1) After article/determiner ("o pq", "um pq", "esse pq") -> ALWAYS noun "porquê"
+        if (prev_is_pt_det(word_start)) {
+            static const char PQ_NOUN[] = "porqu\x85";
+            uint8_t wl = (uint8_t)strlen(PQ_NOUN);
+            memcpy(options[1], PQ_NOUN, wl);
+            option_length[1] = wl;
+            option_count = 2;
+            return true;
+        }
+        // 2) Before end-of-clause punctuation ("pq?", "pq!", "pq.", "pq,") -> ALWAYS "por quê"
+        if (trigger_char != ' ') {
+            static const char PQ_END[] = "por qu\x85";
+            uint8_t wl = (uint8_t)strlen(PQ_END);
+            memcpy(options[1], PQ_END, wl);
+            option_length[1] = wl;
+            option_count = 2;
+            return true;
+        }
+        // 3) Mid-sentence ("pq ") -> let PT-BR transformer pick between "por que" vs "porque"
+        static const char *const PORQUES[2] = {"por que", "porque"};
+        for (uint8_t i = 0; i < 2; i++) {
+            uint8_t wl = (uint8_t)strlen(PORQUES[i]);
+            memcpy(options[option_count], PORQUES[i], wl);
+            option_length[option_count] = wl;
+            option_count++;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Auto-capitalization: proper nouns / pronouns (0 ms cost; avoids shell commands at start of line).
+typedef struct { const char *low; const char *cap; } cap_entry_t;
+
+static const cap_entry_t PROPER_EN[] = {
+    {"i", "I"}, {"i'm", "I'm"}, {"i'll", "I'll"}, {"i've", "I've"}, {"i'd", "I'd"},
+    {"english", "English"}, {"portuguese", "Portuguese"}, {"brazil", "Brazil"}, {"brazilian", "Brazilian"},
+    {"spanish", "Spanish"}, {"french", "French"}, {"german", "German"}, {"japanese", "Japanese"},
+    {"monday", "Monday"}, {"tuesday", "Tuesday"}, {"wednesday", "Wednesday"}, {"thursday", "Thursday"},
+    {"friday", "Friday"}, {"saturday", "Saturday"}, {"sunday", "Sunday"},
+    {"january", "January"}, {"february", "February"}, {"april", "April"}, {"june", "June"},
+    {"july", "July"}, {"august", "August"}, {"september", "September"}, {"october", "October"},
+    {"november", "November"}, {"december", "December"},
+    {"github", "GitHub"}, {"youtube", "YouTube"}, {"macos", "macOS"},
+};
+
+static const cap_entry_t PROPER_PT[] = {
+    {"brasil", "Brasil"}, {"portugal", "Portugal"},
+    {"github", "GitHub"}, {"youtube", "YouTube"}, {"macos", "macOS"},
+};
+
+static bool proper_cap_lookup(const char *low, uint8_t len, char *out) {
+    const cap_entry_t *tbl = (active_lang == KB_LANG_PT) ? PROPER_PT : PROPER_EN;
+    uint8_t n = (uint8_t)(active_lang == KB_LANG_PT
+                              ? (sizeof(PROPER_PT) / sizeof(PROPER_PT[0]))
+                              : (sizeof(PROPER_EN) / sizeof(PROPER_EN[0])));
+    for (uint8_t i = 0; i < n; i++) {
+        if (strlen(tbl[i].low) == len && memcmp(tbl[i].low, low, len) == 0) {
+            memcpy(out, tbl[i].cap, len);
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when `pos` in `text[]` starts a new sentence right after '.', '!', or '?' + space(s).
+static bool is_after_sentence_punct(uint16_t pos) {
+    if (pos < 2) return false;
+    int i = (int)pos - 1;
+    if (text[i] != ' ') return false;
+    while (i >= 0 && text[i] == ' ') i--;
+    if (i < 1) return false;
+    char p = text[i];
+    if (p != '.' && p != '!' && p != '?') return false;
+    return ms_is_letter((uint8_t)text[i - 1]);
+}
 
 static bool load_confusables(void) {
     const char *const (*groups)[5] = (active_lang == KB_LANG_PT) ? CONFUSABLE_PT : CONFUSABLE_EN;
@@ -352,6 +471,7 @@ static void clear_line(void) {
     job = IDLE;
     tried = false;
     accepted = 0;
+    lb.valid = false;
     memset(letters, 0, sizeof letters);
     hold_nothing();
 }
@@ -399,6 +519,7 @@ bool kb_swap_lang(const uint8_t *packed_model, const uint8_t *packed_words, kb_l
     job = IDLE;
     tried = false;
     accepted = 0;
+    lb.valid = false;
     hold_nothing();
     return true;
 }
@@ -504,6 +625,7 @@ kb_verdict_t kb_key_char(char c, uint32_t now) {
 
 // The character before the cursor is deleted.
 static void take_back(void) {
+    lb.valid = false;
     if (message_length > run) message_length--;
     if (!known || line_length == 0) {
         forget(false);  // it reached back into text the keyboard did not see typed
@@ -868,6 +990,8 @@ static bool touches(uint8_t a, uint8_t b) {
 }
 
 static float slip_weight_of(const char *meant, uint8_t m) {
+    if (space_shift_fix) return KB_SPACE_SHIFT_WEIGHT;
+    if (lookback_fix) return KB_LOOKBACK_WEIGHT;
     if (two_edit_fix) return KB_TWO_EDIT_WEIGHT;
     if (active_lang == KB_LANG_PT && accent_only_match(options[0], option_length[0], meant, m)) {
         return KB_ACCENT_WEIGHT;
@@ -908,33 +1032,285 @@ static float slip_weight_of(const char *meant, uint8_t m) {
     return KB_SLIP_WEIGHT[near ? KB_EXTRA_NEAR : KB_EXTRA_FAR];
 }
 
+static void emit_cap_only(const char *fixed_word, uint8_t length) {
+    char fixed[KB_MAX_TEXT + 1];
+    memcpy(fixed, fixed_word, length);
+    fixed[length] = trigger_char;
+    fixed[length + 1] = 0;
+    emit(KB_OUT_BACKSPACE, typed_length + 1, 0);
+    emit(KB_OUT_TEXT, 0, fixed);
+    line_length -= typed_length + 1;
+    message_length -= typed_length + 1;
+    text_length = word_start;
+    drop_after(word_start);
+    for (uint8_t i = 0; fixed[i]; i++) put(fixed[i]);
+    tried = false;
+}
+
+// Instant 0ms auto-capitalization for proper nouns ("i"->"I", "portuguese"->"Portuguese", "brasil"->"Brasil")
+// and sentence-start words after '.', '!', '?' + space.
+static bool maybe_auto_cap_inplace(void) {
+    char capped[KB_MAX_WORD + 1];
+    memcpy(capped, typed, typed_length);
+    bool changed = false;
+
+    bool all_lower = true;
+    for (uint8_t i = 0; i < typed_length; i++) {
+        if (ms_is_upper((uint8_t)typed[i])) {
+            all_lower = false;
+            break;
+        }
+    }
+    if (!all_lower) return false;
+
+    if (proper_cap_lookup(options[0], typed_length, capped)) {
+        changed = (memcmp(capped, typed, typed_length) != 0);
+    } else if (is_after_sentence_punct(word_start)) {
+        capped[0] = (char)ms_toupper((uint8_t)capped[0]);
+        changed = (capped[0] != typed[0]);
+    }
+    if (!changed) return false;
+    emit_cap_only(capped, typed_length);
+    return true;
+}
+
+// Helper: find previous word immediately before `from` (separated by a single space).
+static bool find_prev_word(uint16_t from, uint16_t *pstart, uint8_t *plen, char *pbuf, char *plow) {
+    if (from < 2 || line[from - 1] != ' ') return false;
+    uint16_t pend = (uint16_t)(from - 1);
+    uint16_t ps = pend;
+    while (ps > 0 && !is_fix_trigger(line[ps - 1])) ps--;
+    uint16_t len = (uint16_t)(pend - ps);
+    if (len == 0 || len > KB_MAX_WORD) return false;
+    for (uint8_t i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)line[ps + i];
+        if (!ms_is_letter(c)) return false;
+        pbuf[i] = (char)c;
+        plow[i] = (char)ms_tolower(c);
+    }
+    *pstart = ps;
+    *plen = (uint8_t)len;
+    return true;
+}
+
+static void add_option_unique(const char *s, uint8_t len) {
+    if (option_count >= OPTIONS || len == 0 || len > KB_MAX_WORD) return;
+    for (uint8_t i = 0; i < option_count; i++) {
+        if (option_length[i] == len && memcmp(options[i], s, len) == 0) return;
+    }
+    memcpy(options[option_count], s, len);
+    option_length[option_count] = len;
+    option_count++;
+}
+
+// Space-shift & merge fixer across (prev_word, cur_word):
+// catches "als o"->"also", "finishe d"->"finished", "reall ygreat"->"really great", "me uamigo"->"meu amigo", "tud obem"->"tudo bem".
+static bool try_space_shift(uint16_t from, bool cur_in_dict) {
+    uint16_t pstart;
+    uint8_t plen;
+    char pbuf[KB_MAX_WORD + 1], plow[KB_MAX_WORD + 1];
+    if (!find_prev_word(from, &pstart, &plen, pbuf, plow)) return false;
+    uint8_t total = (uint8_t)(plen + 1 + typed_length);
+    if (total > KB_MAX_WORD) return false;
+
+    bool prev_in_dict = kb_words_has(plow, plen);
+    // Only check space-shift if at least one half is unknown, OR cur is a single orphan letter
+    if (prev_in_dict && cur_in_dict && typed_length > 1) return false;
+
+    char tmp[KB_MAX_WORD + 2];
+    uint8_t saved_count = 1;
+    char cand[4][KB_MAX_WORD + 1];
+    uint8_t cand_l[4];
+    uint8_t ncand = 0;
+
+    // 1) Merge: prev + cur ("als o" -> "also", "finishe d" -> "finished")
+    uint8_t mlen = (uint8_t)(plen + typed_length);
+    if (mlen <= KB_MAX_WORD) {
+        memcpy(tmp, plow, plen);
+        memcpy(tmp + plen, options[0], typed_length);
+        if (kb_words_has(tmp, mlen) && ncand < 4) {
+            memcpy(cand[ncand], tmp, mlen);
+            cand_l[ncand++] = mlen;
+        }
+    }
+
+    // 2) Shift space RIGHT by 1: (prev + cur[0]) + " " + cur[1:] ("reall ygreat" -> "really great", "me uamigo" -> "meu amigo")
+    if (typed_length >= 2 && plen + 1 <= KB_MAX_WORD) {
+        memcpy(tmp, plow, plen);
+        tmp[plen] = options[0][0];
+        if (kb_words_has(tmp, (uint8_t)(plen + 1)) && kb_words_has(options[0] + 1, (uint8_t)(typed_length - 1)) && ncand < 4) {
+            memcpy(cand[ncand], tmp, plen + 1);
+            cand[ncand][plen + 1] = ' ';
+            memcpy(cand[ncand] + plen + 2, options[0] + 1, typed_length - 1);
+            cand_l[ncand++] = total;
+        }
+    }
+
+    // 3) Shift space LEFT by 1: prev[:-1] + " " + (prev[-1] + cur) ("tud obem" -> "tudo bem", "thei rhouse" -> "their house")
+    if (plen >= 2 && typed_length + 1 <= KB_MAX_WORD) {
+        tmp[0] = plow[plen - 1];
+        memcpy(tmp + 1, options[0], typed_length);
+        if (kb_words_has(plow, (uint8_t)(plen - 1)) && kb_words_has(tmp, (uint8_t)(typed_length + 1)) && ncand < 4) {
+            memcpy(cand[ncand], plow, plen - 1);
+            cand[ncand][plen - 1] = ' ';
+            memcpy(cand[ncand] + plen, tmp, typed_length + 1);
+            cand_l[ncand++] = total;
+        }
+    }
+
+    // 4) Dropped extra leading char matching end of prev word ("tudo obem" -> "tudo bem")
+    if (!cur_in_dict && prev_in_dict && typed_length >= 3 && options[0][0] == plow[plen - 1] &&
+        kb_words_has(options[0] + 1, (uint8_t)(typed_length - 1)) && ncand < 4) {
+        memcpy(cand[ncand], plow, plen);
+        cand[ncand][plen] = ' ';
+        memcpy(cand[ncand] + plen + 1, options[0] + 1, typed_length - 1);
+        cand_l[ncand++] = (uint8_t)(total - 1);
+    }
+
+    if (ncand == 0) return false;
+
+    // Build 2-word options[0..ncand] spanning prev_word + ' ' + cur_word
+    char cur_typed[KB_MAX_WORD + 1], cur_low[KB_MAX_WORD + 1];
+    uint8_t cur_len = typed_length;
+    memcpy(cur_typed, typed, cur_len);
+    memcpy(cur_low, options[0], cur_len);
+
+    memcpy(typed, pbuf, plen);
+    typed[plen] = ' ';
+    memcpy(typed + plen + 1, cur_typed, cur_len);
+    typed_length = total;
+
+    memcpy(options[0], plow, plen);
+    options[0][plen] = ' ';
+    memcpy(options[0] + plen + 1, cur_low, cur_len);
+    option_length[0] = total;
+
+    option_count = saved_count;
+    for (uint8_t i = 0; i < ncand; i++) add_option_unique(cand[i], cand_l[i]);
+    if (option_count <= 1) return false;
+
+    word_start = (uint16_t)(word_start - (plen + 1));
+    space_shift_fix = true;
+    confusable_fix = false;
+    shortcut_fix = false;
+    lookback_fix = false;
+    lb.valid = false;
+    job = FIXING;
+    phase = FIX_READ;
+    return true;
+}
+
+// 2-word bidirectional lookback: when prev word was ambiguous ("mny", "phase", "tough", "mas", "esta")
+// and current word is valid, re-score (prev_cand + " " + cur_word) using right-hand context!
+static bool try_lookback(void) {
+    if (!lb.valid || lb.cand_count <= 1) return false;
+    if ((uint16_t)(lb.start + lb.typed_len + 1) != word_start) {
+        lb.valid = false;
+        return false;
+    }
+    uint8_t cur_len = typed_length;
+    uint8_t total = (uint8_t)(lb.typed_len + 1 + cur_len);
+    if (total > KB_MAX_WORD) {
+        lb.valid = false;
+        return false;
+    }
+    // Check that all expanded candidates fit in KB_MAX_WORD
+    char cur_typed[KB_MAX_WORD + 1], cur_low[KB_MAX_WORD + 1];
+    memcpy(cur_typed, typed, cur_len);
+    memcpy(cur_low, options[0], cur_len);
+
+    option_count = 0;
+    for (uint8_t i = 0; i < lb.cand_count; i++) {
+        uint8_t cl = (uint8_t)(lb.cand_len[i] + 1 + cur_len);
+        if (cl > KB_MAX_WORD) continue;
+        memcpy(options[option_count], lb.cand[i], lb.cand_len[i]);
+        options[option_count][lb.cand_len[i]] = ' ';
+        memcpy(options[option_count] + lb.cand_len[i] + 1, cur_low, cur_len);
+        option_length[option_count] = cl;
+        option_count++;
+    }
+    if (option_count <= 1) {
+        lb.valid = false;
+        return false;
+    }
+
+    memcpy(typed, lb.typed, lb.typed_len);
+    typed[lb.typed_len] = ' ';
+    memcpy(typed + lb.typed_len + 1, cur_typed, cur_len);
+    typed_length = total;
+    word_start = lb.start;
+
+    confusable_fix = lb.confusable;
+    lookback_fix = true;
+    space_shift_fix = false;
+    shortcut_fix = false;
+    lb.valid = false;
+    job = FIXING;
+    phase = FIX_READ;
+    return true;
+}
+
 // The typed word: listed, or not all letters, needs no fix; otherwise find the blocks its candidates are in.
 static void look(void) {
     uint16_t end = line_length - 1, from = end;
     while (from > 0 && !is_fix_trigger(line[from - 1])) from--;
     job = IDLE;
-    if (end - from == 0 || end - from > KB_MAX_WORD + 1) return;
+    if (end - from == 0 || end - from > KB_MAX_WORD + 1) {
+        lb.valid = false;
+        return;
+    }
     typed_length = (uint8_t)(end - from);
     for (uint8_t i = 0; i < typed_length; i++) {
         uint8_t c = (uint8_t)(typed[i] = line[from + i]);
-        if (!ms_is_letter(c)) return;
+        if (!ms_is_letter(c) && !(c == '\'' && i > 0 && i + 1 < typed_length)) {
+            lb.valid = false;
+            return;
+        }
         options[0][i] = (char)ms_tolower(c);
     }
     option_length[0] = typed_length;
     word_start = text_length - 1 - typed_length;
     two_edit_fix = false;
+    shortcut_fix = false;
+    space_shift_fix = false;
+    lookback_fix = false;
+    confusable_fix = false;
     option2_count = 0;
 
-    if (kb_words_has(options[0], typed_length)) {
-        // Real word: check contextual confusable group if we have preceding phrase context.
-        if (word_start > 0 && load_confusables()) {
+    // 1) Mandatory PT-BR shortcut expansion ("pq" -> best of the 4 porquês, even at word_start == 0!)
+    if (load_pt_shortcut()) {
+        shortcut_fix = true;
+        lb.valid = false;
+        job = FIXING;
+        phase = FIX_READ;
+        return;
+    }
+
+    bool cur_in_dict = kb_words_has(options[0], typed_length);
+
+    // 2) Space-shift / merge check across (prev_word, cur_word) when either half is broken or orphan 1-letter
+    if (try_space_shift(from, cur_in_dict)) return;
+
+    if (cur_in_dict) {
+        // 3) Real word: if previous word was ambiguous/confusable, try 2-word bidirectional lookback first!
+        if (try_lookback()) return;
+        lb.valid = false;
+
+        // 4) Check single-word contextual confusable group (even at start if followed by '?'/'!'/'.' for porque?)
+        if ((word_start > 0 || trigger_char != ' ') && load_confusables()) {
             confusable_fix = true;
             job = FIXING;
             phase = FIX_READ;
+            return;
         }
+
+        // 5) Instant 0ms auto-capitalization (proper nouns + sentence start)
+        maybe_auto_cap_inplace();
         return;
     }
-    confusable_fix = false;
+
+    // Unknown word: single-word typo scan (clear stale lookback)
+    lb.valid = false;
     uint8_t first_ascii = ms_strip_accent((uint8_t)options[0][0]);
     kb_words_span(first_ascii, &scan_block, &scan_end);
     if (active_lang == KB_LANG_PT && (first_ascii == 'a' || first_ascii == 'e' || first_ascii == 'i' ||
@@ -1037,14 +1413,44 @@ static uint8_t shared(uint8_t a, uint8_t b) {
     return n;
 }
 
+static void recase_segment(char *seg, uint8_t seg_len, bool typed_upper0, bool all_caps, bool sentence_start) {
+    if (seg_len == 0) return;
+    if (all_caps) {
+        for (uint8_t i = 0; i < seg_len; i++) seg[i] = (char)ms_toupper((uint8_t)seg[i]);
+        return;
+    }
+    char low[KB_MAX_WORD + 1];
+    for (uint8_t i = 0; i < seg_len; i++) low[i] = (char)ms_tolower((uint8_t)seg[i]);
+    if (proper_cap_lookup(low, seg_len, seg)) return;
+    if (typed_upper0 || sentence_start) {
+        seg[0] = (char)ms_toupper((uint8_t)seg[0]);
+    }
+}
+
 static void recase(char *word, uint8_t length) {
     bool all_capitals = typed_length > 1;
-    for (uint8_t i = 0; i < typed_length; i++) all_capitals &= ms_is_upper((uint8_t)typed[i]);
-    for (uint8_t i = 0; i < length; i++) {
-        if (all_capitals || (i == 0 && ms_is_upper((uint8_t)typed[0]))) {
-            word[i] = (char)ms_toupper((uint8_t)word[i]);
-        }
+    for (uint8_t i = 0; i < typed_length; i++) {
+        if (typed[i] == ' ') continue;
+        all_capitals &= ms_is_upper((uint8_t)typed[i]);
     }
+    bool sent0 = is_after_sentence_punct(word_start);
+
+    // Handle multi-word replacements (e.g. "por que", "really great", "my friend") segment by segment
+    uint8_t sp_out = length;
+    for (uint8_t i = 0; i < length; i++) {
+        if (word[i] == ' ') { sp_out = i; break; }
+    }
+    if (sp_out < length) {
+        bool u0 = ms_is_upper((uint8_t)typed[0]);
+        bool u1 = false;
+        for (uint8_t i = 0; i + 1 < typed_length; i++) {
+            if (typed[i] == ' ') { u1 = ms_is_upper((uint8_t)typed[i + 1]); break; }
+        }
+        recase_segment(word, sp_out, u0, all_capitals, sent0);
+        recase_segment(word + sp_out + 1, (uint8_t)(length - sp_out - 1), u1, all_capitals, false);
+        return;
+    }
+    recase_segment(word, length, ms_is_upper((uint8_t)typed[0]), all_capitals, sent0);
 }
 
 // Replace the typed word and its trigger char (space or punctuation) in the typed capitals.
@@ -1071,7 +1477,18 @@ static void decide(uint32_t now) {
     bool fixing = false;
     int32_t trace_score = 0;
 
-    if (confusable_fix) {
+    if (shortcut_fix) {
+        // Mandatory expansion (e.g. "pq" -> best of the 4 porquês)
+        float best_lp = -1e30f;
+        for (uint8_t i = 1; i < option_count; i++) {
+            if (option_logp[i] > best_lp) {
+                best_lp = option_logp[i];
+                chosen = i;
+            }
+        }
+        fixing = (chosen > 0);
+        trace_score = (int32_t)(best_lp * 100.0f);
+    } else if (confusable_fix) {
         float best_lp = -1e30f, second_lp = -1e30f;
         for (uint8_t i = 1; i < option_count; i++) {
             if (option_logp[i] > best_lp) {
@@ -1084,7 +1501,8 @@ static void decide(uint32_t now) {
         }
         float gain = best_lp - option_logp[0];
         float gap = (option_count > 2) ? (best_lp - second_lp) : 10.0f;
-        fixing = chosen && gain >= KB_CONFUSABLE_MARGIN && gap >= KB_CONFUSABLE_RUNNER_UP_GAP;
+        float margin = lookback_fix ? 4.0f : KB_CONFUSABLE_MARGIN;
+        fixing = chosen && gain >= margin && gap >= KB_CONFUSABLE_RUNNER_UP_GAP;
         trace_score = (int32_t)(gain * 100.0f);
         if (!fixing) chosen = 0;
     } else {
@@ -1095,8 +1513,57 @@ static void decide(uint32_t now) {
             if (scores[i] > top) top = scores[i], chosen = i;
         }
         for (uint8_t i = 0; i < option_count; i++) total += expf(scores[i] - top);
-        fixing = chosen && 1 / total >= KB_FIX_AT;
+        float thresh = lookback_fix ? 0.72f : KB_FIX_AT;
+        fixing = chosen && 1 / total >= thresh;
         trace_score = (int32_t)(100 / total);
+
+        // If a single-word typo had plausible candidates but fell short of threshold (e.g. "mny"->61% "my"),
+        // save top-3 candidates for 2-word bidirectional lookback when the next word finishes!
+        if (!fixing && !lookback_fix && !space_shift_fix && trigger_char == ' ' && option_count > 1) {
+            float best_cand = -1e30f;
+            for (uint8_t i = 1; i < option_count; i++) {
+                if (scores[i] > best_cand) best_cand = scores[i];
+            }
+            // Save if best candidate was within ~4 nats of keeping (i.e. >= ~2% plausibility)
+            if (best_cand >= scores[0] - 4.0f) {
+                lb.valid = true;
+                lb.confusable = false;
+                lb.start = word_start;
+                lb.typed_len = typed_length;
+                memcpy(lb.typed, typed, typed_length);
+                lb.cand_count = 1;
+                memcpy(lb.cand[0], options[0], option_length[0]);
+                lb.cand_len[0] = option_length[0];
+                // Pick up to 3 highest-scoring candidates
+                bool used[OPTIONS] = {false};
+                for (uint8_t k = 0; k < 3 && lb.cand_count < 4; k++) {
+                    uint8_t best_i = 0;
+                    float bv = -1e30f;
+                    for (uint8_t i = 1; i < option_count; i++) {
+                        if (!used[i] && scores[i] > bv) { bv = scores[i]; best_i = i; }
+                    }
+                    if (!best_i) break;
+                    used[best_i] = true;
+                    memcpy(lb.cand[lb.cand_count], options[best_i], option_length[best_i]);
+                    lb.cand_len[lb.cand_count] = option_length[best_i];
+                    lb.cand_count++;
+                }
+            }
+        }
+    }
+
+    // Also save kept single-word confusables (e.g. "phase", "tough", "mas", "esta") for 2-word lookback!
+    if (!fixing && confusable_fix && !lookback_fix && trigger_char == ' ' && option_count > 1) {
+        lb.valid = true;
+        lb.confusable = true;
+        lb.start = word_start;
+        lb.typed_len = typed_length;
+        memcpy(lb.typed, typed, typed_length);
+        lb.cand_count = option_count < 4 ? option_count : 4;
+        for (uint8_t i = 0; i < lb.cand_count; i++) {
+            memcpy(lb.cand[i], options[i], option_length[i]);
+            lb.cand_len[i] = option_length[i];
+        }
     }
 
     ms_truncate(base);
@@ -1106,8 +1573,14 @@ static void decide(uint32_t now) {
     trace[typed_length] = '>';
     memcpy(trace + typed_length + 1, options[chosen], option_length[chosen]);
     trace[typed_length + 1 + option_length[chosen]] = 0;
-    kb_trace(fixing ? (confusable_fix ? "ctx-fix" : "fix") : "keep", trace, trace_score, (int32_t)(now - job_started));
-    if (fixing) fix_to(chosen);
+    kb_trace(fixing ? (shortcut_fix ? "pq-fix" : space_shift_fix ? "sp-fix" : lookback_fix ? "lb-fix" : confusable_fix ? "ctx-fix" : "fix") : "keep",
+             trace, trace_score, (int32_t)(now - job_started));
+    if (fixing) {
+        lb.valid = false;
+        fix_to(chosen);
+    } else if (!lookback_fix && !space_shift_fix) {
+        maybe_auto_cap_inplace();
+    }
 }
 
 // One step of reading the options in order, each prefix once: read the next letter of the option in hand, then

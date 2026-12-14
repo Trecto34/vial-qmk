@@ -20,7 +20,7 @@ extern const uint8_t ms_guard_data[];
 #define CHORD_MS 200
 #define KVM_KEY_DELAY_MS 2
 #define MAX_HELD 8
-#define MAX_TAIL_CHARS 14
+#define MAX_TAIL_CHARS 20
 
 // ---------------------------------------------------------------------------
 // Core 1 lifecycle & RAM-resident flash-lockout (started by ChibiOS hal_lld!)
