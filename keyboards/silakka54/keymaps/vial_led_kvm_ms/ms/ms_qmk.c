@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "hardware/flash.h"
 #include "hardware/structs/timer.h"
 #include "hardware/sync.h"
 #include "pico/platform.h"
@@ -10,6 +11,8 @@
 #include "keyboard.h"
 #include "lang_auto.h"
 #include "symbols.h"
+#include "learner.h"
+#include "gaming.h"
 
 extern const uint8_t ms_v4_model_data[];
 extern const uint8_t ms_words_en_data[], ms_bigrams_en_data[], ms_bloom_en_data[];
@@ -93,7 +96,13 @@ typedef enum {
     EVT_SET_OFF,
     EVT_STAT,
     EVT_UNDO_FIX,
+    EVT_GAME_LOCK,   // v4.1: _GAME layer turned on -> hard-freeze the fixer
+    EVT_GAME_UNLOCK,  // v4.1: _GAME layer turned off
+    EVT_HOST_MODE,    // v4.1: Vial Raw HID host-mode packet (PROSE/CODE/TERM/GAME/SECRET)
 } ms_evt_kind_t;
+
+// v4.1 host mode packet (1-byte mode pushed over Vial Raw HID by the PC watcher)
+typedef enum { HOST_PROSE = 0, HOST_CODE = 1, HOST_TERM = 2, HOST_GAME = 3, HOST_SECRET = 4 } ms_host_mode_t;
 
 typedef struct {
     uint8_t kind;
@@ -215,6 +224,67 @@ static void push_evt(ms_evt_kind_t kind, char ch, uint32_t seq, uint32_t now) {
     evt_q[h].now = now;
     __dmb();
     evt_head = next_h;
+}
+
+// ---------------------------------------------------------------------------
+// v4.1 Core 0: game layer, host mode packet, SOCD, combo buffer, dwell EMA,
+// idle Flash ring persistence for the adaptive learner
+// ---------------------------------------------------------------------------
+static volatile uint8_t host_mode_v = HOST_PROSE;
+static bool game_layer_on = false;
+static socd_state_t socd;
+static uint8_t socd_applied = 0;   // logical mask currently registered
+static uint32_t last_keypress_at = 0;
+static bool learn_dirty = false;
+
+// SOCD key index for a keycode (A D W S), 0xFF if not tracked
+static void socd_apply(uint8_t mask);
+static void ms_ring_init(void);
+static void ms_ring_flush(void);
+
+static uint8_t socd_idx_of(uint16_t kc) {
+    switch (kc) {
+        case KC_A: return 0;
+        case KC_D: return 1;
+        case KC_W: return 2;
+        case KC_S: return 3;
+    }
+    return 0xFF;
+}
+
+void ms_qmk_game_layer(bool on) {
+    if (on == game_layer_on) return;
+    game_layer_on = on;
+    push_evt(on ? EVT_GAME_LOCK : EVT_GAME_UNLOCK, 0, core0_seq, timer_read32());
+    if (on) ms_combo_clear();
+}
+
+// Public: queue a combo input while the game layer is on (paced ~8 ms, expires ~90 ms)
+void ms_qmk_combo_push(uint16_t kc) {
+    if (game_layer_on) ms_combo_push(kc, timer_read32());
+}
+
+// Vial Raw HID: 1-byte host mode packet [0x5A, mode, 0, ...] from the PC watcher
+void raw_hid_receive_kb(uint8_t *data, uint8_t length) {
+    (void)length;
+    if (data[0] == 0x5A && data[1] <= (uint8_t)HOST_SECRET) {
+        host_mode_v = data[1];
+        __dmb();
+        push_evt(EVT_HOST_MODE, 0, core0_seq, timer_read32());
+    }
+}
+
+// v4.1 adaptive tapping term (weak-declared in quantum/vial.c; strong here)
+uint16_t vial_user_tapping_term(uint16_t keycode, keyrecord_t *record, uint16_t def) {
+    (void)keycode;
+    (void)record;
+    uint16_t t = ms_adaptive_tapping_term(def);
+    // Home-row mod-taps with an opposite-hand key held keep a higher floor (chordal hold guard)
+    if (IS_QK_MOD_TAP(keycode) && held_count > 0) {
+        uint16_t floor = ms_chordal_tapping_floor();
+        if (t < floor) t = floor;
+    }
+    return t;
 }
 
 static void record_seq(char ch, bool is_char) {
@@ -387,6 +457,20 @@ void ms_core1_entry(void) {
                     __dmb();
                     kb_undo_last_fix(undo_mb_orig, undo_mb_fixed_len);
                     break;
+                case EVT_GAME_LOCK:
+                    kb_freeze(true);   // no synthetic Backspaces mid-match, ever
+                    break;
+                case EVT_GAME_UNLOCK:
+                    kb_freeze(false);
+                    break;
+                case EVT_HOST_MODE: {
+                    // Host watcher governs while connected; on-keyboard Syntax-Lock still
+                    // covers code typed on hosts with no watcher (KVM switch, other PCs).
+                    ms_host_mode_t m = (ms_host_mode_t)host_mode_v;
+                    if (m == HOST_PROSE) kb_freeze(false);
+                    else kb_freeze(true);  // CODE / TERM / GAME / SECRET: autocorrect off
+                    break;
+                }
             }
             core1_flush_outputs(active_fix_seq);
             ms_core1_check_pause();
@@ -629,10 +713,11 @@ static void held_press(uint8_t row, uint8_t col, uint32_t now) {
     }
 }
 
-static bool held_release(uint8_t row, uint8_t col) {
+static bool held_release(uint8_t row, uint8_t col, uint32_t *dwell_out) {
     for (uint8_t i = 0; i < MAX_HELD; i++) {
         if (held[i].active && held[i].row == row && held[i].col == col) {
             bool was_long = timer_elapsed32(held[i].at) > HELD_MS;
+            if (dwell_out) *dwell_out = timer_elapsed32(held[i].at);
             held[i].active = false;
             if (held_count > 0) held_count--;
             if (held_count < 2) chord_started_at = 0;
@@ -662,21 +747,39 @@ void ms_qmk_init(void) {
     tx_head = tx_tail = 0;
     tx_active = false;
     tx_state = TX_IDLE;
+    memset(&socd, 0, sizeof socd);
+    socd_applied = 0;
+    game_layer_on = false;
+    ms_ring_init();  // v4.1: restore adaptive learner state (user dict, bigrams, motor, tau, SOCD)
+    __dmb();
     core1_go = true;
     __dmb();
 }
 
 bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
                 uint16_t kc_togg, uint16_t kc_stat,
-                uint16_t kc_en, uint16_t kc_pt, uint16_t kc_off) {
+                uint16_t kc_en, uint16_t kc_pt, uint16_t kc_off, uint16_t kc_socd) {
     if (!is_keyboard_master() || !core1_go) return true;
 
     bool ours = (keycode == kc_togg || keycode == kc_stat ||
-                 keycode == kc_en || keycode == kc_pt || keycode == kc_off);
+                 keycode == kc_en || keycode == kc_pt || keycode == kc_off || keycode == kc_socd);
     uint32_t now = timer_read32();
+    last_keypress_at = now;
 
     if (!record->event.pressed) {
-        bool was_long = held_release(record->event.key.row, record->event.key.col);
+        // v4.1 layer-gated hardware SOCD: releases go through the state machine while gaming
+        if (game_layer_on && ms_learn_socd() != SOCD_OFF) {
+            uint8_t si = socd_idx_of(keycode);
+            if (si != 0xFF) {
+                socd_apply(ms_socd_event(&socd, (socd_mode_t)ms_learn_socd(), si, false));
+                return false;
+            }
+        }
+        uint32_t dwell = 0;
+        bool was_long = held_release(record->event.key.row, record->event.key.col, &dwell);
+        // v4.1 dwell- & APM-adaptive tapping term (skip gaming & modifiers)
+        if (dwell && !game_layer_on && !is_modifier_kc(keycode) && !is_layer_kc(keycode) && !ours)
+            ms_dwell_observe(dwell);
         if (was_long && active_profile != PROF_OFF) {
             pending_dead = DEAD_NONE;
             record_seq(0, false);
@@ -690,6 +793,17 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
             return false;
         }
         return !ours;
+    }
+
+    // v4.1 layer-gated hardware SOCD: while the _GAME layer is on, A/D/W/S run through the
+    // SOCD state machine (OFF / NEUTRAL / LAST_WIN, persisted in the learner Flash ring)
+    if (game_layer_on) {
+        uint8_t si = socd_idx_of(keycode);
+        if (si != 0xFF && !IS_QK_MOD_TAP(keycode)) {
+            if (ms_learn_socd() == SOCD_OFF) return true;  // pass through untouched
+            socd_apply(ms_socd_event(&socd, (socd_mode_t)ms_learn_socd(), si, true));
+            return false;
+        }
     }
 
     // While non-blocking KVM HID replay is in progress, splice incoming user keys cleanly onto the TX queue!
@@ -745,6 +859,13 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         else if (keycode == kc_pt) push_evt(EVT_SET_PT, 0, core0_seq, now);
         else if (keycode == kc_off) push_evt(EVT_SET_OFF, 0, core0_seq, now);
         else if (keycode == kc_stat) push_evt(EVT_STAT, 0, core0_seq, now);
+        else if (keycode == kc_socd) {
+            // Cycle SOCD: OFF -> NEUTRAL -> LAST_WIN -> OFF (persisted via the learner Flash ring)
+            uint8_t next = (ms_learn_socd() == SOCD_OFF) ? SOCD_NEUTRAL
+                        : (ms_learn_socd() == SOCD_NEUTRAL) ? SOCD_LAST_WIN : SOCD_OFF;
+            ms_learn_set_socd(next);
+            learn_dirty = true;
+        }
         return false;
     }
 
@@ -889,10 +1010,136 @@ static void emit_fix(const ms_fix_msg_t *msg) {
     }
 }
 
+// Sync the SOCD logical mask with the HID report (register new bits, unregister dropped bits)
+static void socd_apply(uint8_t mask) {
+    static const uint8_t KC[SOCD_KEYS] = {KC_A, KC_D, KC_W, KC_S};
+    uint8_t diff = (uint8_t)(socd_applied ^ mask);
+    for (uint8_t i = 0; i < SOCD_KEYS; i++) {
+        if (diff & (1u << i)) {
+            if (mask & (1u << i)) register_code(KC[i]);
+            else unregister_code(KC[i]);
+        }
+    }
+    socd_applied = mask;
+}
+
+// ---------------------------------------------------------------------------
+// v4.1 learner Flash ring: append-only 32 KB (8 x 4 KB sectors) at the top of Flash,
+// just below the Vial EEPROM wear-leveling region. Full-state snapshot pages (256 B),
+// flushed only after 45-60 s of keyboard idle with Core 1 parked, so XIP never stalls typing.
+// ---------------------------------------------------------------------------
+#define MS_RING_SIZE (32u * 1024u)
+#define MS_RING_PAGE 256u
+#define MS_RING_PAGES (MS_RING_SIZE / MS_RING_PAGE)
+#define MS_RING_MAGIC0 0x4Du
+#define MS_RING_MAGIC1 0x4Cu
+#define MS_IDLE_FLUSH_MS 50000u
+
+static const uint8_t *ring_page_ptr(uint16_t page) {
+    return (const uint8_t *)(0x10000000u + PICO_FLASH_SIZE_BYTES - 8192u - MS_RING_SIZE + (uint32_t)page * MS_RING_PAGE);
+}
+
+static bool ring_page_valid(const uint8_t *p, uint16_t *seq, uint8_t *len) {
+    if (p[0] != MS_RING_MAGIC0 || p[1] != MS_RING_MAGIC1) return false;
+    uint8_t sum = 0;
+    uint8_t l = p[5];
+    if (l == 0 || l > MS_LEARN_REC_MAX) return false;
+    for (uint8_t i = 0; i < l; i++) sum = (uint8_t)(sum + p[8 + i]);
+    if (sum != p[6]) return false;
+    *seq = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+    *len = l;
+    return true;
+}
+
+static uint16_t ring_next_seq = 0;
+static uint16_t ring_cursor = 0;      // first free page
+static uint8_t last_page[MS_RING_PAGE];
+static bool last_page_valid = false;
+
+static void ms_ring_init(void) {
+    uint16_t best_seq = 0;
+    bool found = false;
+    const uint8_t *best_p = NULL;
+    uint8_t best_len = 0;
+    for (uint16_t pg = 0; pg < MS_RING_PAGES; pg++) {
+        const uint8_t *p = ring_page_ptr(pg);
+        uint16_t seq; uint8_t len;
+        if (ring_page_valid(p, &seq, &len)) {
+            if (!found || (int16_t)(seq - best_seq) > 0) { found = true; best_seq = seq; best_p = p; best_len = len; }
+        }
+    }
+    if (found) {
+        ms_learn_restore(best_p + 8, best_len);
+        ring_next_seq = (uint16_t)(best_seq + 1);
+        memcpy(last_page, best_p, MS_RING_PAGE);
+        last_page_valid = true;
+        // first free page after the newest one
+        ring_cursor = 0;
+        for (uint16_t pg = 0; pg < MS_RING_PAGES; pg++) {
+            uint16_t idx = (uint16_t)((best_seq + 1 + pg) % MS_RING_PAGES);
+            const uint8_t *p = ring_page_ptr(idx);
+            if (p[0] != MS_RING_MAGIC0 || p[1] != MS_RING_MAGIC1) { ring_cursor = idx; break; }
+        }
+    } else {
+        ring_cursor = 0;
+    }
+}
+
+static void ms_ring_flush(void) {
+    uint8_t page[MS_RING_PAGE];
+    memset(page, 0xFF, sizeof page);
+    uint16_t len = 0;
+    ms_learn_snapshot(page + 8, &len);
+    if (len == 0) return;
+    if (last_page_valid && memcmp(last_page + 8, page + 8, len) == 0) return;  // nothing changed
+
+    page[0] = MS_RING_MAGIC0; page[1] = MS_RING_MAGIC1;
+    page[2] = (uint8_t)(ring_next_seq & 0xFF); page[3] = (uint8_t)(ring_next_seq >> 8);
+    page[5] = (uint8_t)len;
+    uint8_t sum = 0;
+    for (uint16_t i = 0; i < len; i++) sum = (uint8_t)(sum + page[8 + i]);
+    page[6] = sum;
+
+    // Erase-ahead when the cursor enters a fresh sector (the oldest pages get recycled)
+    uint32_t offset = (uint32_t)ring_cursor * MS_RING_PAGE;
+    uint32_t ring_base = PICO_FLASH_SIZE_BYTES - 8192u - MS_RING_SIZE;
+    if ((offset % 4096u) == 0) {
+        // entering a new sector: erase it fully (holds only fully-consumed old pages)
+        int irq = save_and_disable_interrupts();
+        rp2040_flash_lockout_enter();
+        flash_range_erase(ring_base + offset, 4096u);
+        rp2040_flash_lockout_exit();
+        restore_interrupts(irq);
+    }
+
+    int irq = save_and_disable_interrupts();
+    rp2040_flash_lockout_enter();
+    flash_range_program(ring_base + offset, page, MS_RING_PAGE);
+    rp2040_flash_lockout_exit();
+    restore_interrupts(irq);
+
+    memcpy(last_page, page, MS_RING_PAGE);
+    last_page_valid = true;
+    ring_next_seq++;
+    ring_cursor = (uint16_t)((ring_cursor + 1) % MS_RING_PAGES);
+}
+
 void ms_qmk_work(void) {
     if (!is_keyboard_master() || !core1_go) return;
 
     tx_work();
+
+    // v4.1: frame-accurate combo buffer (paced ~8 ms, expires ~90 ms)
+    if (game_layer_on) {
+        uint16_t kc = ms_combo_poll(timer_read32());
+        if (kc) { tx_begin_if_needed(); tx_push_op(kc, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); tx_work(); }
+    }
+
+    // v4.1: flush the adaptive learner to the Flash ring only after ~50 s idle
+    if (last_keypress_at && timer_elapsed32(last_keypress_at) > MS_IDLE_FLUSH_MS && !kb_fixing()) {
+        last_keypress_at = timer_read32();  // re-arm (flush at most once per idle period)
+        ms_ring_flush();
+    }
 
     if (held_count > 0 && !held_invalidated && held_exceeded()) {
         held_invalidated = true;

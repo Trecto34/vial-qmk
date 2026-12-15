@@ -7,10 +7,29 @@
 #ifdef V4_DEBUG
 #include <stdio.h>
 #endif
+
+// --- v4.1 static tech/dev loanword no-accent list (~50 words, ~300 B Flash) ---
+// PT mode never fixes or accents these verbatim (typed form matches; "panico" still -> "pânico").
+static const char *const TECH_NO_ACCENT[] = {
+    "panic", "cache", "stack", "heap", "shader", "branch", "commit", "proxy", "socket",
+    "token", "flash", "quant", "kernel", "debug", "nmap", "ffuf", "burp", "sudo", "buffer",
+    "string", "pointer", "struct", "class", "array", "hash", "index", "patch", "merge",
+    "clone", "script", "server", "client", "packet", "router", "driver", "thread",
+    "mutex", "syscall", "register", "vector", "sprite", "hitbox", "frame", "combo",
+    "driver", "render", "pipeline", "swap", "ioctl", "mmap", "null",
+};
+static bool tech_no_accent(const char *w, uint8_t len) {
+    for (uint8_t i = 0; i < sizeof(TECH_NO_ACCENT) / sizeof(TECH_NO_ACCENT[0]); i++) {
+        const char *t = TECH_NO_ACCENT[i];
+        if (strlen(t) == len && memcmp(t, w, len) == 0) return true;
+    }
+    return false;
+}
 #include "symbols.h"
 #include "words.h"
 
 #include "lang_auto.h"
+#include "learner.h"
 
 #define LINE_BUF 256
 #define OUTPUTS 6
@@ -53,7 +72,11 @@ static char trigger_char = ' ';
 
 typedef enum { JOB_IDLE, JOB_SCAN } job_t;
 static job_t job = JOB_IDLE;
-static bool retro_pending = false;  // language flipped: re-fix the last committed word on the next char
+static bool retro_pending = false;       // language flipped: re-fix the last committed word on the next char
+static bool retro_pending_second = false;  // v4.1: also re-evaluate the slot before it
+static bool syntax_locked = false;  // code/CLI syntax detected: freeze fixes until Enter
+static bool hard_frozen = false;     // game layer / host GAME-SECRET mode: freeze until unfrozen
+static uint32_t last_char_at_ms = 0;
 
 static char typed[KB_MAX_WORD + 1], options[OPTIONS][KB_MAX_WORD + 1];
 static uint8_t typed_length, option_length[OPTIONS], option_rank[OPTIONS], option_edits[OPTIONS], option_count;
@@ -936,7 +959,8 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
         }
     }
     // 3) Shift space LEFT: prev[:-1] + " " + (prev[-1] + cur)
-    if (plen >= 2 && typed_length + 1 <= KB_MAX_WORD) {
+    //    v4.1 guard: never tear apart a short valid prev word ("eu so" must not become "e uso")
+    if (plen >= 2 && typed_length + 1 <= KB_MAX_WORD && !(prev_in_dict && plen <= 3)) {
         tmp[0] = plow[plen - 1]; memcpy(tmp + 1, options[0], typed_length);
         if (kb_words_has(plow, (uint8_t)(plen - 1)) && kb_words_has(tmp, (uint8_t)(typed_length + 1)) && ncand < 5) {
             cands[ncand].is_pair = true;
@@ -1193,6 +1217,7 @@ static void finish_scan_and_score(void) {
     uint16_t pstart; uint8_t plen = 0;
     char pbuf[KB_MAX_WORD + 1], plow[KB_MAX_WORD + 1];
     if (!find_prev_word(word_start, &pstart, &plen, pbuf, plow)) plen = 0;
+    const uint8_t plow_len = plen;
 
     int16_t fsc[OPTIONS];
     for (uint8_t i = 1; i < option_count; i++) fsc[i] = fast_cand_score(i, plow, plen);
@@ -1222,10 +1247,11 @@ static void finish_scan_and_score(void) {
                      memcmp(options[0], options[1], option_length[1]) == 0 &&
                      (options[0][typed_length - 1] == 's' || options[0][typed_length - 1] == 'r'));
 
-    // Loanword guard: never blind-accent a >=5-letter word that is valid in the OTHER language
-    // ("panic" stays "panic" in "o kernel deu panic", "real" stays "real") - defer those to the GRU.
+    // Loanword + short-homograph guard: never blind-accent a word that is valid in the OTHER
+    // language ("panic" stays "panic"; 1-3 letter EN/PT homographs "so"->"so", "no", "do", "as",
+    // "a", "e" defer to the GRU lattice, which needs real PT context to flip them to "só"/"nó"/...).
     bool other_lang_word = (active_lang == KB_LANG_PT) && option_edits[1] == 0 &&
-                           typed_length >= 5 && lang_auto_other_dict_has(options[0], typed_length, active_lang);
+                           lang_auto_other_dict_has(options[0], typed_length, active_lang);
 
     // <2ms INSTANT FAST-PATH for unambiguous typos & PT auto-accents!
     bool fast_win = false;
@@ -1249,6 +1275,7 @@ static void finish_scan_and_score(void) {
         fixed[fl] = trigger_char; fixed[fl + 1] = 0;
         kb_trace("fast-fix", fixed, fsc[1], option_rank[1]);
         emit_span_diff(word_start, fixed, (uint8_t)(fl + 1));
+        ms_learn_on_fix(options[0], typed_length, options[1], fl, plow, plow_len, last_char_at_ms);
         last_unfixed_len = 0;
         lat_push_single(word_start, fixed, fl, options[1], option_rank[1], trigger_char);
         return;
@@ -1262,13 +1289,20 @@ static void finish_scan_and_score(void) {
     if (have_gru) gru_v4_predict(lat_prev_state(lat_best_beam_idx()), &pr);
 
     // Unknown typed word has OOV log-prob penalty (-14.5 baseline)
-    float keep_lp = have_gru ? (gru_v4_score(&pr, options[0], typed_length, 0) - 3.5f) : -14.0f;
+    // v4.1 learner: user dictionary boosts words the user keeps reverting to
+    float keep_lp = (have_gru ? (gru_v4_score(&pr, options[0], typed_length, 0) - 3.5f) : -14.0f)
+                    + ms_learn_word_bonus(options[0], typed_length);
     scores[0] = keep_lp;
     uint8_t best_i = 0;
     float top = scores[0];
     for (uint8_t i = 1; i < n_sc; i++) {
         float lp = have_gru ? gru_v4_score(&pr, options[i], option_length[i], option_rank[i]) : -10.0f;
         float sw = slip_weight_of(options[0], option_length[0], options[i], option_length[i], option_edits[i]);
+        // v4.1 learner: personal dictionary + bigram + learned opposite-hand transposition (< 40 ms)
+        lp += ms_learn_word_bonus(options[i], option_length[i]);
+        if (plow_len) lp += ms_learn_bigram_bonus(plow, plow_len, options[i], option_length[i]);
+        lp += ms_learn_motor_bonus(options[0], option_length[0], options[i], option_length[i],
+                                   ms_learn_flight_ms());
         scores[i] = lp + sw;
         if (scores[i] > top) { top = scores[i]; best_i = i; }
     }
@@ -1280,7 +1314,7 @@ static void finish_scan_and_score(void) {
     { float dbg_top = -1e30f; for (uint8_t i = 0; i < n_sc; i++) if (scores[i] > dbg_top) dbg_top = scores[i];
       fprintf(stderr, "[score] fast_win=%d post=%.3f top=%.2f keep=%.2f\n", (int)fast_win, post, dbg_top, scores[0]); }
 #endif
-    if (best_i > 0 && post >= KB_FIX_AT) {
+    if (best_i > 0 && post >= ms_learn_fix_threshold(KB_FIX_AT)) {  // v4.1 adaptive tau
         char fixed[KB_MAX_TEXT + 1];
         uint8_t fl = option_length[best_i];
         memcpy(fixed, options[best_i], fl);
@@ -1288,6 +1322,7 @@ static void finish_scan_and_score(void) {
         fixed[fl] = trigger_char; fixed[fl + 1] = 0;
         kb_trace("v4-fix", fixed, (int32_t)(post * 100.0f), 0);
         emit_span_diff(word_start, fixed, (uint8_t)(fl + 1));
+        ms_learn_on_fix(options[0], typed_length, options[best_i], fl, plow, plow_len, last_char_at_ms);
         last_unfixed_len = 0;
         lat_push_single(word_start, fixed, fl, options[best_i], option_rank[best_i], trigger_char);
         return;
@@ -1349,6 +1384,28 @@ static void look(void) {
     two_edit_fix = false;
     option2_count = 0;
 
+    // v4.1: camelCase / PascalCase identifiers are code -> Syntax-Lock, never fix
+    for (uint8_t i = 1; i < typed_length; i++) {
+        if (ms_is_upper((uint8_t)typed[i]) && !ms_is_upper((uint8_t)typed[i - 1]) && ms_is_letter((uint8_t)typed[i - 1])) {
+            syntax_locked = true;
+            lat_reset();
+            return;
+        }
+    }
+
+    // v4.1: classify any pending backspace (D) -> retype (R) edit intent (Gboard-style learner)
+    {
+        uint16_t ps; uint8_t pl = 0; char pb[KB_MAX_WORD + 1], plow[KB_MAX_WORD + 1];
+        const char *prev = find_prev_word(from, &ps, &pl, pb, plow) ? plow : NULL;
+        ms_learn_word_boundary(last_char_at_ms, options[0], typed_length, prev, pl);
+    }
+
+    // v4.1: static tech/dev loanwords (PT mode) are never fixed or accented ("o kernel deu panic")
+    if (active_lang == KB_LANG_PT && tech_no_accent(options[0], typed_length)) {
+        lat_push_single(word_start, typed, typed_length, options[0], 1, trigger_char);
+        return;
+    }
+
     // 0) Session ignore-list (words user undid via 1-tap Backspace)
     if (is_ignored_word(options[0], typed_length)) {
         lat_push_single(word_start, typed, typed_length, options[0], kb_words_rank(options[0], typed_length), trigger_char);
@@ -1403,7 +1460,10 @@ static void look(void) {
             }
             float gain = best_lp - lp0;
             float gap = (option_count > 2) ? (best_lp - second_lp) : 10.0f;
-            if (best_i > 0 && gain >= KB_CONFUSABLE_MARGIN && gap >= 1.0f) {
+            // v4.1: 1-2 letter confusables ("e"/"é", "a"/"há") need right-hand context --
+            // defer them into the Viterbi lattice instead of committing on left context alone.
+            bool short_conf = (typed_length <= 2);
+            if (best_i > 0 && !short_conf && gain >= KB_CONFUSABLE_MARGIN && gap >= 1.0f) {
                 char fixed[KB_MAX_TEXT + 1];
                 uint8_t fl = option_length[best_i];
                 memcpy(fixed, options[best_i], fl);
@@ -1411,6 +1471,7 @@ static void look(void) {
                 fixed[fl] = trigger_char; fixed[fl + 1] = 0;
                 kb_trace("ctx-fix", fixed, (int32_t)(gain * 100.0f), 0);
                 emit_span_diff(word_start, fixed, (uint8_t)(fl + 1));
+                ms_learn_on_fix(options[0], typed_length, options[best_i], fl, NULL, 0, last_char_at_ms);
                 lat_push_single(word_start, fixed, fl, options[best_i], option_rank[best_i], trigger_char);
                 return;
             }
@@ -1537,7 +1598,8 @@ static void retro_fix_last_on_swap(void) {
     uint8_t wlen = sl->cand_len[0];
     if (wlen < 3 || wlen > KB_MAX_WORD) return;
     if (kb_words_has(sl->cand[0], wlen)) return;  // valid in the new language: leave it alone
-    if (sl->cand_rank[0] != 0) return;           // was a valid/already-fixed word in the old language: keep it
+    // Was a REAL old-language word (Tier-1, not an obscure Tier-2 Bloom collision)? Keep it.
+    if (sl->cand_rank[0] != 0 && lang_auto_other_tier1_has(sl->cand[0], wlen, active_lang)) return;
 
     // Snapshot (later calls may invalidate the slot)
     char low[KB_MAX_WORD + 1];
@@ -1622,7 +1684,10 @@ bool kb_swap_lang_v4(const uint8_t *words, const uint8_t *bigrams, const uint8_t
     active_lang = lang;
     job = JOB_IDLE;
     last_unfixed_len = 0;
-    retro_pending = true;  // runs inside kb_key_char once the trigger char is in the line
+    // v4.1: 2-slot retro -- the first pass re-fixes the last slot; if it fires, the previous
+    // (now last) slot gets re-evaluated too on the next pass (chained via retro_pending).
+    retro_pending = true;
+    retro_pending_second = true;
     return true;
 }
 
@@ -1634,20 +1699,63 @@ void kb_set_mode(kb_mode_t to) {
 kb_mode_t kb_mode(void) { return mode; }
 bool kb_enabled(void) { return mode != KB_OFF; }
 bool kb_fixing(void) { return job == JOB_SCAN; }
-void kb_new_line(void) { if (mode != KB_OFF) forget(true); }
+void kb_new_line(void) {
+    if (mode != KB_OFF) forget(true);
+    syntax_locked = false;  // v4.1: a fresh line is a clean slate
+    retro_pending = retro_pending_second = false;
+}
+
+// v4.1 Syntax-Lock: code/CLI punctuation freezes autocorrect for the rest of the line
+// (reset cleanly on Enter). camelCase identifiers and mid-word symbols lock too.
+static bool is_syntax_char(char c) {
+    return c == '/' || c == '\\' || c == ':' || c == '=' || c == '>' || c == '<' ||
+           c == '|' || c == '&' || c == '$' || c == '_' || c == '{' || c == '}' ||
+           c == '[' || c == ']' || c == '~' || c == '^' || c == '%' || c == '#' ||
+           c == '@' || c == '+' || c == '*';
+}
+
+void kb_freeze(bool on) {
+    if (on == hard_frozen) return;
+    hard_frozen = on;
+    if (on) {
+        lat_reset(); job = JOB_IDLE; retro_pending = false;
+    } else {
+        syntax_locked = false;
+        forget(true);  // clean line state when the game/host lock lifts
+    }
+}
+
+bool kb_frozen(void) { return hard_frozen; }
 
 kb_verdict_t kb_key_char(char c, uint32_t now) {
     (void)now;
     if (mode == KB_OFF) return KB_PASS;
     job = JOB_IDLE;
+    ms_learn_char((uint8_t)c, now);
+    if (is_syntax_char(c)) {  // Syntax-Lock: freeze the current token/line, reset on Enter
+        syntax_locked = true;
+        lat_reset();
+        retro_pending = false;
+        return KB_PASS;
+    }
+    if (hard_frozen) return KB_PASS;  // game layer / host GAME mode: pass everything, no fixes
+    if (syntax_locked) return KB_PASS;
     if (!known) {
         if (c == ' ') { line_length = 0; known = true; lat_reset(); }
         return KB_PASS;
     }
     line_append(c);
+    last_char_at_ms = now;
     if (retro_pending) {
         retro_pending = false;
-        if (known) retro_fix_last_on_swap();  // after line_append: emitted diffs match the host cursor
+        if (known) {
+            retro_fix_last_on_swap();  // after line_append: emitted diffs match the host cursor
+            // v4.1 second slot: chain one more retro pass for the word before the last
+            if (retro_pending_second) {
+                retro_pending_second = false;
+                retro_pending = true;  // re-arm: the next char (or this one's look()) re-runs it
+            }
+        }
     }
     if (is_fix_trigger(c) && line_length > 1 && ms_is_letter((uint8_t)line[line_length - 2])) {
         trigger_char = c;
@@ -1661,7 +1769,9 @@ kb_verdict_t kb_key_backspace(uint32_t now) {
     if (mode == KB_OFF) return KB_PASS;
     job = JOB_IDLE;
     lat_reset();  // invalidate deferred lattice safely on any manual Backspace!
+    if (hard_frozen || syntax_locked) { ms_learn_flush_pending(); return KB_PASS; }
     if (!known || line_length == 0) { forget(false); return KB_PASS; }
+    ms_learn_delete((uint8_t)line[line_length - 1], now);  // v4.1 edit-intent capture
     line_length--;
     if (last_unfixed_len > 0 && line_length <= last_unfixed_start) last_unfixed_erased = true;
     return KB_PASS;
@@ -1670,6 +1780,10 @@ kb_verdict_t kb_key_backspace(uint32_t now) {
 kb_verdict_t kb_key_enter(uint32_t now) {
     (void)now;
     if (mode == KB_OFF) return KB_PASS;
+    syntax_locked = false;  // clean reset on Enter
+    retro_pending = false;
+    ms_learn_enter();
+    ms_learn_flush_pending();
     forget(true);
     return KB_PASS;
 }
@@ -1677,6 +1791,9 @@ kb_verdict_t kb_key_enter(uint32_t now) {
 kb_verdict_t kb_key_other(uint32_t now) {
     (void)now;
     if (mode == KB_OFF) return KB_PASS;
+    syntax_locked = true;  // Ctrl/Alt/Esc/Tab/arrows: freeze the current line, reset on Enter
+    retro_pending = false;
+    ms_learn_flush_pending();
     forget(false);
     return KB_PASS;
 }
@@ -1685,6 +1802,11 @@ void kb_undo_last_fix(const char *orig_text, uint8_t fixed_len) {
     if (!orig_text || !orig_text[0]) return;
     job = JOB_IDLE;
     lat_reset();
+    {   // v4.1 learner: penalize the fix, boost the raw word in the dynamic user dictionary
+        uint8_t ul = (uint8_t)strlen(orig_text);
+        if (ul > 0 && is_fix_trigger(orig_text[ul - 1])) ul--;
+        if (ul) ms_learn_on_undo(orig_text, ul);
+    }
     uint8_t olen = (uint8_t)strlen(orig_text);
     uint8_t wlen = olen;
     if (wlen > 0 && is_fix_trigger(orig_text[wlen - 1])) wlen--;
@@ -1709,6 +1831,6 @@ void kb_undo_last_fix(const char *orig_text, uint8_t fixed_len) {
 
 void kb_work(uint32_t now) {
     (void)now;
-    if (mode == KB_OFF || !known) return;
+    if (mode == KB_OFF || !known || hard_frozen || syntax_locked) return;
     if (job == JOB_SCAN) scan_step();
 }

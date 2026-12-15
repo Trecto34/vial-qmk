@@ -7,7 +7,8 @@
         {"name": "MS\nStat", "title": "makes-sense: print active language + RP2040 speed", "shortName": "MSSt"},
         {"name": "MS\nEN", "title": "makes-sense: switch to English S1", "shortName": "MSEN"},
         {"name": "MS\nPT", "title": "makes-sense: switch to Brazilian Portuguese S1", "shortName": "MSPT"},
-        {"name": "MS\nOff", "title": "makes-sense: turn off", "shortName": "MSOff"}
+        {"name": "MS\nOff", "title": "makes-sense: turn off", "shortName": "MSOff"},
+        {"name": "MS\nSOCD", "title": "game layer SOCD: cycle off / neutral / last-win", "shortName": "MSocd"}
     ],
     "matrix": {
         "rows": 10,

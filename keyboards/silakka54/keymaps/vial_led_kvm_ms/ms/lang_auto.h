@@ -11,3 +11,4 @@ void lang_auto_reset(void);
 void lang_auto_backspace(void);
 kb_lang_t lang_auto_on_char(char c, uint32_t now, kb_lang_t cur_lang);
 bool lang_auto_other_dict_has(const char *w, uint8_t len, kb_lang_t active_lang);
+bool lang_auto_other_tier1_has(const char *w, uint8_t len, kb_lang_t active_lang);

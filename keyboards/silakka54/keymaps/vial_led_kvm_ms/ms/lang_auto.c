@@ -123,6 +123,15 @@ bool lang_auto_other_dict_has(const char *w, uint8_t len, kb_lang_t active_lang)
     return kb_dict_has((active_lang == KB_LANG_PT) ? &en_dict : &pt_dict, w, len);
 }
 
+// Is this word in the *inactive* language's Tier-1 MKW3 (not just the Tier-2 Bloom)?
+// Distinguishes real old-language words from obscure Tier-2 collisions when deciding
+// whether a retro-fix on language flip may re-evaluate a committed slot.
+bool lang_auto_other_tier1_has(const char *w, uint8_t len, kb_lang_t active_lang) {
+    if (!ready || len == 0 || len > KB_MAX_WORD) return false;
+    return (active_lang == KB_LANG_PT) ? kb_dict_has(&en_dict, w, len)
+                                       : kb_dict_has(&pt_dict, w, len);
+}
+
 void lang_auto_set_blooms(const uint8_t *packed_en_bloom, const uint8_t *packed_pt_bloom) {
     kb_bloom_open(&en_bloom, packed_en_bloom);
     kb_bloom_open(&pt_bloom, packed_pt_bloom);

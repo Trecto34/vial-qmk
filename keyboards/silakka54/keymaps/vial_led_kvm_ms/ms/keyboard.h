@@ -41,6 +41,8 @@ kb_verdict_t kb_key_enter(uint32_t now);
 kb_verdict_t kb_key_other(uint32_t now);
 
 void kb_new_line(void);
+void kb_freeze(bool on);   // v4.1: hard freeze (game layer / host GAME-SECRET mode): no fixes at all
+bool kb_frozen(void);
 void kb_undo_last_fix(const char *orig_text, uint8_t fixed_len);
 void kb_work(uint32_t now);
 bool kb_output(kb_out_t *out);

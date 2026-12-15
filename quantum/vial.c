@@ -525,6 +525,14 @@ static void reload_tap_dance(void) {
 }
 #endif
 
+// v4.1 (Silakka54): user hook so keymaps can adapt the tapping term (dwell/APM EMA)
+// without duplicating get_tapping_term symbols with VIAL_TAP_DANCE_ENABLE.
+__attribute__((weak)) uint16_t vial_user_tapping_term(uint16_t keycode, keyrecord_t *record, uint16_t def) {
+    (void)keycode;
+    (void)record;
+    return def;
+}
+
 #ifdef TAPPING_TERM_PER_KEY
 uint16_t get_tapping_term(uint16_t keycode, keyrecord_t *record) {
 #ifdef VIAL_TAP_DANCE_ENABLE
@@ -535,9 +543,9 @@ uint16_t get_tapping_term(uint16_t keycode, keyrecord_t *record) {
     }
 #endif
 #ifdef QMK_SETTINGS
-    return qs_get_tapping_term(keycode, record);
+    return vial_user_tapping_term(keycode, record, qs_get_tapping_term(keycode, record));
 #else
-    return TAPPING_TERM;
+    return vial_user_tapping_term(keycode, record, TAPPING_TERM);
 #endif
 }
 

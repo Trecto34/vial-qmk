@@ -6,15 +6,23 @@ void ms_qmk_init(void);
 
 // Call from process_record_user() for every key event.
 // Custom keycodes:
-//   kc_togg: cycle EN -> PT-BR -> OFF
-//   kc_stat: print active language + 64-step RP2040 Q15 benchmark
+//   kc_togg: cycle AUTO -> EN -> PT-BR -> OFF
+//   kc_stat: print active language + 64-step RP2040 GRU benchmark
 //   kc_en / kc_pt / kc_off: explicit non-cycling mode switches
+//   kc_socd: cycle layer-gated SOCD (off -> neutral -> last-win -> off)
 bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
                 uint16_t kc_togg, uint16_t kc_stat,
-                uint16_t kc_en, uint16_t kc_pt, uint16_t kc_off);
+                uint16_t kc_en, uint16_t kc_pt, uint16_t kc_off, uint16_t kc_socd);
 
 // Call from housekeeping_task_user().
 void ms_qmk_work(void);
 
 // True when autocorrect is enabled and the active language (auto or manual) is PT-BR.
 bool ms_qmk_is_pt_active(void);
+
+// v4.1: call from layer_state_set_user()/keyboard_post_init_user() with IS_LAYER_ON(_GAME).
+// Hard-freezes the autocorrect lattice while the game layer is on (no synthetic Backspaces).
+void ms_qmk_game_layer(bool on);
+
+// v4.1: queue a combo input while the game layer is on (paced ~8 ms, ~90 ms expiry).
+void ms_qmk_combo_push(uint16_t kc);

@@ -23,3 +23,4 @@
 
 // makes-sense v4: unified bilingual 24d Zipf + 8K 3-gram Flash embeddings + 96d SRAM GRU (~38 KB RAM, ~1.1 ms/word)
 #define MS_V4_GRU 1
+

@@ -17,6 +17,31 @@ v4 replaces the two 169 KB character-level transformers (11.8 ms/step) with a **
 - **Non-blocking 5–7 ms/key KVM replay TX queue** on Core 0 (keeps the 1000 Hz matrix scan alive during fix playback) + minimal-diff HID (only backspaces to the first changed character).
 - Memory: Flash 88.7% (236 KB free), SRAM statics 63 KB + 195 KB heap (the model is no longer heap-copied — ~170 KB more free heap than v3.1).
 
+## v4.1 – Context-Awareness, Adaptive Learner & Gaming
+
+### Syntax-Lock, Gaming Hard-Bypass & Host Mode Push
+- **On-Keyboard Syntax-Lock:** `/ \ : = > < | & $ _ { } [ ] ~ ^ % # @ + *` (and camelCase/PascalCase identifiers, Ctrl/Alt/Esc/Tab/arrows) immediately freeze autocorrect and clear the 5-word lattice for the current line; **reset cleanly on Enter**. Your code and CLI are never mangled, with zero host software.
+- **Gaming hard-bypass:** layer **`_GAME` (layer 6)** completely freezes the fixer — no synthetic Backspaces mid-match, ever. Sustained WASD/QWER chords (> 200 ms) lock it too via the existing chord detector.
+- **Vial Raw HID host mode push:** a 1-byte packet (`[0x5A, mode]`, modes `PROSE/CODE/TERM/GAME/SECRET`, `raw_hid_receive_kb`) lets a PC watcher govern the keyboard; `makes-sense-ref/host_mode_watcher.py` watches Hyprland's `activewindow` (kitty → TERM, nvim/code/burpsuite → CODE, Steam → GAME) and reconnects automatically across KVM switches. On hosts without the watcher, on-keyboard Syntax-Lock still covers you.
+
+### Bilingual Collision & Retro-Fix Fixes
+- **Short-word homographs** (`so`, `no`, `do`, `as`, `a`, `e` — valid in both languages) are never blind-accented; they defer to the GRU lattice, which needs real PT context (`eu so quero café → eu só quero café`, while `so i think` stays `so`).
+- **`e ↔ é` routing:** 1–2 letter confusables skip the immediate ctx-fix and resolve in the **5-word Viterbi lattice with right-hand context** (`meu amigo não e você? → não é você?`, while `eu e você` stays).
+- **2-slot retro-fix:** a mid-sentence EN↔PT flip now re-evaluates the last **two** committed unknown words, and Tier-2 Bloom collisions no longer block it (a word is only protected if it is a real **Tier-1** word of the old language).
+- **Static tech/dev loanword list (~50 words):** `panic, cache, stack, heap, shader, branch, commit, proxy, socket, token, flash, quant, kernel, debug, nmap, ffuf, burp, sudo, ...` stay **verbatim** in PT sentences (`o kernel deu panic`), while `panico → pânico` still auto-accents.
+- Backspace counts are UTF-8 **character** based (internal 1-byte accents = 1 backspace): `nao sei por que → não sei por que` replays exactly.
+
+### Gboard-Style Adaptive Learner (~22 KB SRAM + 32 KB Flash ring)
+- **Backspace edit-intent classifier** (`ms/learner.c`): autocorrect-undo (penalize fix, boost the raw word in the dynamic user dictionary — auto-promotes after 2–3 undos), manual typo fix (extracts the physical edit op: opposite-hand transposition with < 40 ms flight time gets boosted in the motor table), contextual/grammar fix (personal bigram cache boost), and phrase/mind-change (Ctrl+Backspace, > 1.5 words, > 3 s pause, low similarity — ignored completely).
+- **Online motor adaptation:** decayed 26×26 transposition table, per-key slip/drop EMAs — all feeding candidate log-probs.
+- **Personal caches:** 256-slot dynamic user dictionary + 512-slot bigram cache (LRU + frequency decay) added directly to Viterbi scores; **adaptive `τ`** tracks the rolling 50-fix undo rate (CLI bursts tighten, clean prose relaxes).
+- **Stall-free Flash persistence:** a 32 KB wear-leveled ring at the top of Flash (below the Vial EEPROM region) gets a 256-byte snapshot page only after **~50 s of keyboard idle**, with Core 1 parked and interrupts masked — XIP never stalls typing.
+
+### Adaptive Gaming & Input Shaping
+- **Dwell-APM-adaptive `TAPPING_TERM`** (~185 ms → 125 ms in fast bursts, 135–145 ms floor for home-row mod-taps with an opposite-hand key held) via the new `vial_user_tapping_term()` weak hook in `quantum/vial.c` — no duplicate-symbol conflict with `VIAL_TAP_DANCE_ENABLE`.
+- **Layer-gated hardware SOCD** on `_GAME`: `OFF / NEUTRAL` (A+D = neither, CS2 anti-cheat safe) `/ LAST_WIN`, cycled with the new **MS SOCD** keycode and persisted in the Flash ring.
+- **Frame-accurate combo input buffer:** 8-slot ring, ~8 ms tap pacing, ~90 ms expiry (`ms_qmk_combo_push()`).
+
 ## v3.1 – previous architecture (superseded)
 
 ## Highlights
@@ -54,7 +79,8 @@ v4 replaces the two 169 KB character-level transformers (11.8 ms/step) with a **
 | KVM 1   | Switch to KVM channel 1 |
 | KVM 2   | Switch to KVM channel 2 |
 | MS Tgl  | Cycle autocorrect: **AUTO → EN → PT-BR → Off** (starts in AUTO) |
-| MS Stat | Type live Core 1 Q15 vs float benchmark & status |
+| MS Stat | Type live Core 1 GRU benchmark & status |
+| MS SOCD | Cycle game-layer SOCD: off → neutral → last-win (persisted) |
 | MS EN   | Switch autocorrect directly to **English** |
 | MS PT   | Switch autocorrect directly to **Brazilian Portuguese** |
 | MS Off  | Disable autocorrect |

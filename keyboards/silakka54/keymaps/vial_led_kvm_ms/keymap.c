@@ -4,6 +4,9 @@
 #include QMK_KEYBOARD_H
 #include "ms/ms_qmk.h"
 
+// v4.1: dedicated game layer (autocorrect hard-bypass + SOCD + combo buffer)
+enum silakka_layers { _BASE = 0, _FN = 1, _GAME = 6 };
+
 const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
 
     [0] = LAYOUT(
@@ -48,13 +51,14 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
         KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
                                             KC_TRNS, KC_TRNS, KC_TRNS,           KC_TRNS,  KC_TRNS,  KC_TRNS
     ),
-    [6] = LAYOUT(
-        KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
-        KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
-        KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
-        KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
-                                            KC_TRNS, KC_TRNS, KC_TRNS,           KC_TRNS,  KC_TRNS,  KC_TRNS
+    [_GAME] = LAYOUT(  // v4.1: game layer -- hard-freezes autocorrect + enables SOCD/combo input
+        KC_ESC,  KC_1,    KC_2,    KC_3,    KC_4,    KC_5,                               KC_6,    KC_7,    KC_8,    KC_9,    KC_0,    KC_MINS,
+        KC_TAB,  KC_Q,    KC_W,    KC_E,    KC_R,    KC_T,                               KC_Y,    KC_U,    KC_I,    KC_O,    KC_P,    KC_BSPC,
+        KC_LCTL, KC_A,    KC_S,    KC_D,    KC_F,    KC_G,                               KC_H,    KC_J,    KC_K,    KC_L,    KC_SCLN, KC_QUOT,
+        KC_LSFT, KC_Z,    KC_X,    KC_C,    KC_V,    KC_B,                               KC_N,    KC_M,    KC_COMM, KC_DOT,  KC_SLSH, KC_RSFT,
+                                            KC_LGUI, KC_SPC,  KC_SPC,           KC_ENT,  KC_RCTL,  KC_RALT
     ),
+
     [7] = LAYOUT(
         KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
         KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
@@ -169,6 +173,7 @@ void keyboard_post_init_user(void) {
     rgblight_sethsv_noeeprom(0, 0, 0);
     rgblight_layers = my_rgb_layers;
     ms_qmk_init();
+    ms_qmk_game_layer(layer_state_is(_GAME));  // v4.1: freeze fixes while gaming
     pt_active = ms_qmk_is_pt_active();
     rgb_render_state();
 }
@@ -198,6 +203,7 @@ bool led_update_user(led_t led_state) {
 // Update LED when layers change (unless overridden by caps states)
 layer_state_t layer_state_set_user(layer_state_t state) {
     current_layer = get_highest_layer(state);
+    ms_qmk_game_layer(layer_state_is(_GAME));  // v4.1: hard-bypass autocorrect on the game layer
     rgb_render_state();
     return state;
 }
@@ -216,6 +222,7 @@ enum kvm_keycodes {
     MS_EN,                // explicitly select English S1
     MS_PT,                // explicitly select Brazilian Portuguese S1
     MS_OFF,               // explicitly turn makes-sense off
+    MS_SOCD,              // cycle layer-gated SOCD: off -> neutral -> last-win
 };
 
 #ifndef KVM_TAP_DELAY_MS
@@ -242,5 +249,5 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         }
         return false;
     }
-    return ms_qmk_key(keycode, record, MS_TOGG, MS_STAT, MS_EN, MS_PT, MS_OFF);
+    return ms_qmk_key(keycode, record, MS_TOGG, MS_STAT, MS_EN, MS_PT, MS_OFF, MS_SOCD);
 }
