@@ -38,3 +38,22 @@ v4.2 measurement log (per-case diff vs v4.1.1 on the re-curated 594 suite):
 Known v4.2.1 trade-off: "cafe"->"cafe-accent" auto-accent margin regressed (1 regression-suite
 case); +5 suite net vs v4.1 is dominated by T4 human-level wins (swap-1 tough->thought,
 swap-12 e->e-accent + massa DNH, rrain->train, en-3opB-2, lattice-4/7/11, dnh-9, mixed-11).
+
+## v4.5 PC-only bidirectional ablation (verdict: NOT worth TRRS)
+
+Right-RP2040 Backward-GRU gate test, run entirely on the PC harness
+(`KB_PC_BIDIR` ifdef hook in ms/keyboard.c + makes-sense-ref/bidir/):
+backward GRU trained identically to v4.2.1 (dropout=0, 15% tech mix, val ce 5.147)
+on reversed sequences, its lattice-resolution delta added to the forward gain.
+
+| Config | T1 | T2 | T4 | Total |
+|---|---|---|---|---|
+| shipped v4.2.1 (forward only) | 179 | 116 | 72/103 | 505/594 |
+| bidir, beta=1.0 | 176 | 113 | 74 | 501 (DNH damage) |
+| bidir, beta=0.5 | 178 | 115 | 74 | 505 (flat) |
+
+Genuine right-context wins exist (their->there swap-3, homo-4 "nao e voce"->"nao é
+voce"), but the backward model's noise on PT inflections cancels them: net T4 +1.9pp
+at the cost of 5 regressions incl. a DNH case. Decision rule (T4 80%+ with T2 steady)
+FAILS decisively -> v4.5 TRRS split-MCU protocol is shelved until the model scale
+changes (e.g. RP2350 ~1M params). Firmware build is byte-identical with the hook.

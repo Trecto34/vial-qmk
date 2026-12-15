@@ -713,6 +713,45 @@ static uint8_t lat_best_beam_idx(void) {
     return best;
 }
 
+#ifdef KB_PC_BIDIR
+// v4.5 PC-ONLY ablation: second (backward) GRU scoring the lattice right-to-left.
+// Never compiled into firmware -- the real v4.5 would run this on the Right RP2040
+// over TRRS. Auto-opens the backward blob on first use.
+#include "gru_v4_bwd.h"
+extern const uint8_t ms_v4_model_bwd_data[];
+static bool kb_bwd_ready = false, kb_bwd_tried = false;
+static bool kb_bwd_open_once(void) {
+    if (!kb_bwd_tried) { kb_bwd_tried = true; kb_bwd_ready = gru_bwd_open(ms_v4_model_bwd_data); }
+    return kb_bwd_ready;
+}
+// Backward score of a full-window path: sum over slots of log P_bwd(w_i | w_{i+1..end}).
+static float kb_bwd_path_score(uint8_t nslots, const uint8_t *cand_idx) {
+    if (!kb_bwd_open_once()) return 0.0f;
+    gru_bstate_t st;
+    gru_bwd_reset_bos(&st);
+    float tot = 0.0f;
+    uint16_t pid = punct_tok_id(lat[nslots - 1].trigger);
+    if (pid) {
+        gru_bpred_t pp;
+        gru_bwd_predict(&st, &pp);
+        tot += gru_bwd_score_id(&pp, pid);
+        gru_bstate_t ps;
+        gru_bwd_step_id(&st, pid, &ps);
+        st = ps;
+    }
+    for (int i = (int)nslots - 1; i >= 0; i--) {
+        uint8_t ci = cand_idx[i];
+        gru_bpred_t pr;
+        gru_bwd_predict(&st, &pr);
+        tot += gru_bwd_score(&pr, lat[i].cand[ci], lat[i].cand_len[ci], lat[i].cand_rank[ci]);
+        gru_bstate_t ns;
+        gru_bwd_step(&st, lat[i].cand[ci], lat[i].cand_len[ci], &ns);
+        st = ns;
+    }
+    return tot;
+}
+#endif
+
 static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_t on_scr_len,
                                       char trig, bool is_real,
                                       uint8_t ncand, char cands[][KB_MAX_WORD + 1],
@@ -839,6 +878,15 @@ static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_
                 }
             }
             float gain = (lat[lat_len - 1].beam_score[best_end] - lat_base_score) - keep_sc;
+#ifdef KB_PC_BIDIR
+            // v4.5 PC ablation: add the backward-GRU delta between the two competing paths
+            // (true right-hand context evidence) to the forward beam delta.
+            if (kb_bwd_open_once()) {
+                uint8_t keep_ci[LAT_MAX], best_ci[LAT_MAX];
+                for (uint8_t i = 0; i < lat_len; i++) { keep_ci[i] = 0; best_ci[i] = path[i]; }
+                gain += 0.5f * (kb_bwd_path_score(lat_len, best_ci) - kb_bwd_path_score(lat_len, keep_ci));
+            }
+#endif
             // v4.1.1: accent-only confusable pairs ("e"/"é", "nos"/"nós", "esta"/"está") are
             // near-deterministic grammar decisions with a strong GRU signal: commit at a lower
             // margin than arbitrary real-word swaps (tough/thought stays at the strict 4.0).
