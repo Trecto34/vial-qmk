@@ -282,8 +282,12 @@ bool kb_bloom_has(const kb_bloom_t *b, const char *word, uint8_t length) {
     uint32_t h1 = fnv1a_bytes(word, length, 0x811C9DC5u);
     uint32_t h2 = fnv1a_bytes(word, length, 0x9E3779B9u) | 1u;
     uint32_t nbits = b->nbits;
+    // v4.1.1 CRITICAL FIX: h1 + i*h2 overflows uint32 (the Python packer sets bits with
+    // unbounded ints), so every probe for i >= 1 read the WRONG bit and the whole Tier-2
+    // Bloom silently returned false for valid words. Use 64-bit accumulation.
+    uint64_t base = (uint64_t)h1;
     for (uint8_t i = 0; i < b->k; i++) {
-        uint32_t bit = (h1 + (uint32_t)i * h2) % nbits;
+        uint32_t bit = (uint32_t)((base + (uint64_t)i * (uint64_t)h2) % nbits);
         if (((b->bits[bit >> 3] >> (bit & 7u)) & 1u) == 0) return false;
     }
     return true;
@@ -297,6 +301,13 @@ bool kb_words_open(const uint8_t *packed) {
 
 bool kb_words_set_bloom(const uint8_t *packed_bloom) {
     return kb_bloom_open(&active_bloom, packed_bloom);
+}
+
+// v4.1.1: is this word in the ACTIVE language's Tier-2 validity Bloom (130k PT / 70k EN
+// inflected forms like "levo", "volto", "ligaria")? Such words are valid rare forms:
+// the fixer must not "correct" them into more common near-misses ("levo" -> "levou").
+bool kb_words_bloom_has(const char *word, uint8_t length) {
+    return kb_bloom_has(&active_bloom, word, length);
 }
 
 uint8_t kb_words_rank(const char *word, uint8_t length) {

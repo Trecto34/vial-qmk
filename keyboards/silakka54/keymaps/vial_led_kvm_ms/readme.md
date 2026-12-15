@@ -106,3 +106,12 @@ Run `make clean` between `MASTER_LEFT` and `MASTER_RIGHT` builds. Flash the resu
 
 - Upstream keyboard & LED base: [Squalius-cephalus/silakka54](https://github.com/Squalius-cephalus/silakka54)
 - On-keyboard transformer architecture & English `S1` model: [makes-sense/keyboard-36kb](https://huggingface.co/makes-sense/keyboard-36kb) / [narasim-teja/halo](https://github.com/narasim-teja/halo)
+
+## v4.1.1 capacity test suite (tests/)
+596 generated cases across 4 tiers (T1 EASY -> T4 HUMAN-LEVEL) + the 37-test regression
+suite, run on the exact firmware C engine on PC. See tests/README.md. Current baseline:
+T1 90.3% | T2 89.4% | T3 85.4% | T4 61.9% | 37/37 regressions.
+The suite hunt fixed 15+ real engine bugs: uint32 overflow that killed both Tier-2 Blooms,
+lattice anchor drift after the 5-slot window shift, spurious EN<->PT flips on shared
+homographs (so/ate/era), space-shift hijacks (tenso/trocara/pao-tipo), de-accenting
+"fixes", retro merge bypass, and contraction-shaped junk words in the Tier-1/2 data.

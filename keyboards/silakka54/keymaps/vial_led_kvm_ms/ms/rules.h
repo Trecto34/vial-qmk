@@ -16,14 +16,16 @@
 // (edits.edit_kind), the share of the posterior a fix needs, and the shortest word a fix may write.
 #define KB_KEEP_WEIGHT -0.010050335853501442f
 enum { KB_NEAR_KEY, KB_FAR_KEY, KB_SWAPPED, KB_MISSING, KB_DOUBLED, KB_EXTRA_NEAR, KB_EXTRA_FAR, KB_EDIT_KINDS };
+// v4.1: recalibrated for the word-level GRU. The old -6.2 nats (char-model scale) drowned the
+// GRU's compressed junk-vs-real-word gap and left word-final doubles/drops/swaps unfixed.
 static const float KB_SLIP_WEIGHT[KB_EDIT_KINDS] = {
-    -6.226536669287466f,  // near-key
-    -8.2f,                // far-key (gentler than -9.73 to catch slips like thereh/shon)
-    -6.226536669287466f,  // swapped
-    -6.226536669287466f,  // missing
-    -6.226536669287466f,  // doubled
-    -6.226536669287466f,  // extra-near
-    -8.2f,                // extra-far
+    -3.0f,   // near-key
+    -4.5f,   // far-key
+    -2.0f,   // swapped (transpositions are the most common typo)
+    -2.5f,   // missing
+    -2.5f,   // doubled
+    -3.0f,   // extra-near
+    -4.5f,   // extra-far
 };
 #define KB_FIX_AT 0.78f
 #define KB_MIN_FIX_LETTERS 2

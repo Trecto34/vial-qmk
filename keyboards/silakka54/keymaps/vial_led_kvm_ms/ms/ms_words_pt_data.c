@@ -1,4 +1,4 @@
-// Generated PT-BR 30k MKW3 frequency-ranked Tier-1 wordlist (30007 words, 197458 bytes). Do not edit.
+// Generated PT-BR 20.8k MKW3 frequency-ranked wordlist (30007 words, 197458 bytes). v4.1.1 repack (unchanged content). Do not edit.
 #include <stdint.h>
 
 const uint8_t ms_words_pt_data[197458] __attribute__((aligned(4))) = {

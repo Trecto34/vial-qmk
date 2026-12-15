@@ -17,6 +17,11 @@ static const char *const TECH_NO_ACCENT[] = {
     "clone", "script", "server", "client", "packet", "router", "driver", "thread",
     "mutex", "syscall", "register", "vector", "sprite", "hitbox", "frame", "combo",
     "driver", "render", "pipeline", "swap", "ioctl", "mmap", "null",
+    // v4.1.1: dev workflow + gaming slang loanwords that must stay verbatim in PT prose
+    "boot", "reboot", "build", "deploy", "rebase", "squash", "push", "pull", "fetch",
+    "staged", "ranked", "support", "gameplay", "scrim", "smurf", "clutch", "carry",
+    "dodge", "gank", "poke", "lane", "teamfight", "hitless", "speedrun", "any%", "nerf",
+    "buff", "loot", "respawn", "checkpoint", "boss", "inventory", "quest", "npc", "hud",
 };
 static bool tech_no_accent(const char *w, uint8_t len) {
     for (uint8_t i = 0; i < sizeof(TECH_NO_ACCENT) / sizeof(TECH_NO_ACCENT[0]); i++) {
@@ -61,6 +66,12 @@ typedef struct {
 static lat_slot_t lat[LAT_MAX];
 static uint8_t lat_len = 0;
 static gru_state_t lat_base_state;
+// v4.1.1: accumulated beam-chain score of the base anchor. Beam scores stay absolute from BOS
+// across window shifts, while keep_sc re-anchors at 0 from the (shifted) base state: without
+// subtracting this, every retroactive commit gain after 5+ words was under-estimated by the
+// pre-window chain (-17 nats in "ela nao so tem razao como e gentil") and valid accent flips
+// (e->é, nos->nós, esta->está) never committed.
+static float lat_base_score = 0.0f;
 static bool lat_base_valid = false;
 
 static char line[LINE_BUF];
@@ -182,9 +193,9 @@ static uint8_t silakka_key_dist(uint8_t a, uint8_t b) {
 }
 
 // --- Confusable tables (EN & PT-BR; NO "mas"->"mais"!) ---
-#define KB_CONFUSABLE_MARGIN 4.2f
+#define KB_CONFUSABLE_MARGIN 5.5f  // v4.1.1: killed wrong left-context swaps ("we went"->"we want")
 #define KB_ACCENT_WEIGHT -1.5f
-#define KB_TWO_EDIT_WEIGHT -9.0f
+#define KB_TWO_EDIT_WEIGHT -5.0f
 
 static const char *const CONFUSABLE_EN[][5] = {
     {"tough", "though", "thought", "through", NULL},
@@ -242,6 +253,10 @@ static const char *const CONFUSABLE_PT[][5] = {
     {"maquina", "m\x80quina", NULL, NULL, NULL},
     {"fabrica", "f\x80""brica", NULL, NULL, NULL},
     {"copia", "c\x87pia", NULL, NULL, NULL},
+    {"so", "s\x87", NULL, NULL, NULL},          // so -> só ("ela so tem razao")
+    {"la", "l\x80", NULL, NULL, NULL},          // la -> lá ("la fora")
+    {"as", "\x81s", NULL, NULL, NULL},          // as -> às ("fecha as oito")
+    {"avo", "av\x87", "av\x88", NULL, NULL},    // avo -> avó/avô
 };
 
 typedef struct { const char *low; const char *cap; } cap_entry_t;
@@ -251,6 +266,8 @@ static const cap_entry_t PROPER_EN[] = {
     {"spanish", "Spanish"}, {"french", "French"}, {"german", "German"}, {"japanese", "Japanese"},
     {"monday", "Monday"}, {"tuesday", "Tuesday"}, {"wednesday", "Wednesday"}, {"thursday", "Thursday"},
     {"friday", "Friday"}, {"saturday", "Saturday"}, {"sunday", "Sunday"},
+    {"mondays", "Mondays"}, {"tuesdays", "Tuesdays"}, {"wednesdays", "Wednesdays"}, {"thursdays", "Thursdays"},
+    {"fridays", "Fridays"}, {"saturdays", "Saturdays"}, {"sundays", "Sundays"},
     {"january", "January"}, {"february", "February"}, {"april", "April"}, {"june", "June"},
     {"july", "July"}, {"august", "August"}, {"september", "September"}, {"october", "October"},
     {"november", "November"}, {"december", "December"},
@@ -381,6 +398,17 @@ static bool personal_lookup(const char *bad, uint8_t bl, char *out, uint8_t *out
 }
 
 // --- Edit distance helpers ---
+// v4.1.1: true when cand == typed with exactly one character deleted (any position)
+static bool is_deletion_of(const char *typed, uint8_t tl, const char *cand, uint8_t cl) {
+    if (cl + 1 != tl) return false;
+    for (uint8_t k = 0; k <= cl; k++) {
+        if (memcmp(typed, cand, k) == 0 && memcmp(typed + k + 1, cand + k, (size_t)(cl - k)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool accent_only_match(const char *a, uint8_t al, const char *b, uint8_t bl) {
     if (al != bl) return false;
     bool diff = false;
@@ -390,6 +418,55 @@ static bool accent_only_match(const char *a, uint8_t al, const char *b, uint8_t 
         if (ms_strip_accent(ca) != ms_strip_accent(cb)) return false;
     }
     return diff;
+}
+
+// v4.1.1: an accent-only "fix" may only ADD accents (typed "voce" -> "você"). A candidate
+// that strips an accent the user typed with a dead key ("às" -> "as", "há" typed as such)
+// is a de-correction and must never be proposed.
+static bool accent_add_only(const char *typed, uint8_t tl, const char *cand, uint8_t cl) {
+    if (!accent_only_match(typed, tl, cand, cl)) return false;
+    for (uint8_t i = 0; i < tl; i++) {
+        uint8_t ct = (uint8_t)typed[i], cc = (uint8_t)cand[i];
+        if ((ms_is_accent_lower(ct) || ms_is_accent_upper(ct)) &&
+            !ms_is_accent_lower(cc) && !ms_is_accent_upper(cc)) {
+            return false;  // candidate removes a typed accent
+        }
+    }
+    return true;
+}
+
+// v4.1.1: grammar priors for PT short accent homographs. The 169K GRU's raw gains overlap
+// between "não e hoje" (needs é) and "voce e eu" (keeps e), so a tiny high-precision rule
+// based on the previous word separates them: "não/como/quem/isso + é" vs "eu/ele/ela + e".
+static float pt_homograph_prior(const char *prev, uint8_t plen, const char *cand, uint8_t clen) {
+    if (!prev || plen == 0 || plen > KB_MAX_WORD) return 0.0f;
+    // é (single byte 0x84): boosted after negation/question/cleft openers, penalised after subject pronouns
+    if (clen == 1 && (uint8_t)cand[0] == MS_CH_E_ACUTE) {
+        if ((plen == 3 && (memcmp(prev, "nao", 3) == 0 || memcmp(prev, "n\x83o", 3) == 0)) ||
+            (plen == 4 && (memcmp(prev, "como", 4) == 0 || memcmp(prev, "quem", 4) == 0 ||
+                           memcmp(prev, "isso", 4) == 0 || memcmp(prev, "tudo", 4) == 0 ||
+                           memcmp(prev, "onde", 4) == 0))) {
+            return 1.5f;
+        }
+        if ((plen == 2 && memcmp(prev, "eu", 2) == 0) ||
+            (plen == 3 && (memcmp(prev, "ele", 3) == 0 || memcmp(prev, "ela", 3) == 0 ||
+                           memcmp(prev, "tu", 2) == 0)) ||
+            (plen == 4 && (memcmp(prev, "eles", 4) == 0 || memcmp(prev, "elas", 4) == 0 ||
+                           memcmp(prev, "voce", 4) == 0 || memcmp(prev, "voc\x85", 4) == 0)) ||
+            (plen == 5 && memcmp(prev, "voces", 5) == 0)) {
+            return -2.5f;
+        }
+        // é after possessives/pronouns: "o irmao dela e muito engracado"
+        if ((plen == 4 && (memcmp(prev, "dela", 4) == 0 || memcmp(prev, "dele", 4) == 0))) {
+            return 1.5f;
+        }
+    }
+    // só (s + 0x87): "não só ... como ..." is a fixed construction
+    if (clen == 2 && (uint8_t)cand[0] == 's' && (uint8_t)cand[1] == MS_CH_O_ACUTE &&
+        plen == 3 && (memcmp(prev, "nao", 3) == 0 || memcmp(prev, "n\x83o", 3) == 0)) {
+        return 1.5f;
+    }
+    return 0.0f;
 }
 
 static bool one_edit_stripped(const char *low, uint8_t n, const char *word, uint8_t length, bool strip) {
@@ -498,6 +575,7 @@ static float slip_weight_of(const char *low, uint8_t t, const char *meant, uint8
 // --- Line buffer & minimal-diff emission ---
 static void lat_reset(void) {
     lat_len = 0;
+    lat_base_score = 0.0f;
     if (gru_v4_ready()) {
         gru_v4_reset_bos(&lat_base_state);
         lat_base_valid = true;
@@ -618,6 +696,7 @@ static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_
             if (lat[0].beam_score[i] > lat[0].beam_score[b0]) b0 = i;
         }
         lat_base_state = lat[0].beam_state[b0];
+        lat_base_score = lat[0].beam_score[b0];
         memmove(&lat[0], &lat[1], (LAT_MAX - 1) * sizeof(lat_slot_t));
         lat_len--;
     }
@@ -651,7 +730,16 @@ static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_
         uint8_t best_p = 0;
         for (uint8_t p = 0; p < prev_cnt; p++) {
             float lp = gru_v4_score(&preds[p], cands[c], clens[c], cranks[c]);
+            // v4.1.1: MKBG Flash bigram reinforcement ("não é" beats "não e" even when the
+            // GRU's own state signal is weak): 0.05 ms hash lookups, max ~2 nats.
+            if (lat_len > 0) {
+                lp += (float)kb_bigram_score(lat[lat_len - 1].cand[p], lat[lat_len - 1].cand_len[p],
+                                             cands[c], clens[c]) * (2.0f / 255.0f);
+            }
             float sc = prev_scores[p] + lp + motors[c];
+#ifdef V4_DEBUG
+            fprintf(stderr, "   [beam] cand=%s p=%u prev=%.2f lp=%.2f mo=%.2f\n", cands[c], p, prev_scores[p], lp, motors[c]);
+#endif
             if (sc > best_sc) {
                 best_sc = sc;
                 best_p = p;
@@ -669,6 +757,11 @@ static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_
             sl->beam_state[c] = st_p;
         }
     }
+#ifdef V4_DEBUG
+    fprintf(stderr, "[lat-push] slot=%u w0=%s ncand=%u trig=%c", lat_len, cands[0], ncand, trig);
+    for (uint8_t c = 1; c < ncand; c++) fprintf(stderr, " |%s(m%.1f,b%.1f)", cands[c], motors[c], sl->beam_score[c]);
+    fprintf(stderr, "\n");
+#endif
     lat_len++;
 
     // Check if any earlier slot (0..lat_len-2) had deferred alternatives that right-hand context just resolved!
@@ -698,6 +791,10 @@ static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_
                 gru_pred_t kp;
                 gru_v4_predict(&ks, &kp);
                 keep_sc += gru_v4_score(&kp, lat[i].cand[0], lat[i].cand_len[0], lat[i].cand_rank[0]) + lat[i].motor_lp[0];
+                if (i > 0) {
+                    keep_sc += (float)kb_bigram_score(lat[i - 1].cand[0], lat[i - 1].cand_len[0],
+                                                      lat[i].cand[0], lat[i].cand_len[0]) * (2.0f / 255.0f);
+                }
                 gru_state_t next_ks;
                 gru_v4_step(&ks, lat[i].cand[0], lat[i].cand_len[0], &next_ks);
                 ks = next_ks;
@@ -709,8 +806,27 @@ static void lat_push_and_maybe_commit(uint16_t start, const char *on_scr, uint8_
                     ks = next_ks;
                 }
             }
-            float gain = lat[lat_len - 1].beam_score[best_end] - keep_sc;
-            float req = lat[first_diff].is_real_word ? 4.0f : 1.8f;
+            float gain = (lat[lat_len - 1].beam_score[best_end] - lat_base_score) - keep_sc;
+            // v4.1.1: accent-only confusable pairs ("e"/"é", "nos"/"nós", "esta"/"está") are
+            // near-deterministic grammar decisions with a strong GRU signal: commit at a lower
+            // margin than arbitrary real-word swaps (tough/thought stays at the strict 4.0).
+            bool acc_pair = true;
+            for (uint8_t c = 1; c < lat[first_diff].cand_count; c++) {
+                if (lat[first_diff].cand_len[c] != lat[first_diff].cand_len[0] ||
+                    !accent_only_match(lat[first_diff].cand[0], lat[first_diff].cand_len[0],
+                                       lat[first_diff].cand[c], lat[first_diff].cand_len[c])) {
+                    acc_pair = false;
+                    break;
+                }
+            }
+            float req = lat[first_diff].is_real_word
+                            ? (acc_pair ? (lat[first_diff].cand_len[0] <= 1 ? 3.2f : 2.6f) : 4.0f)
+                            : 1.8f;
+#ifdef V4_DEBUG
+            fprintf(stderr, "[lat-check] first_diff=%u gain=%.2f req=%.2f acc=%d cand0=%s keep=%.2f beam=%.2f\n",
+                    first_diff, gain, req, (int)acc_pair, lat[first_diff].cand[0], keep_sc,
+                    lat[lat_len - 1].beam_score[best_end]);
+#endif
 
             if (gain >= req) {
                 char new_span[KB_MAX_TEXT + 2];
@@ -906,7 +1022,10 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
     if (total > KB_MAX_WORD) return false;
 
     bool prev_in_dict = kb_words_has(plow, plen);
-    if (prev_in_dict && cur_in_dict && typed_length > 1) return false;
+    // v4.1.1: two VALID words must never merge ("trocar a senha" -> "trocara" was real PT!).
+    // Merges are for two broken halves ("als o", "finishe d") or the "a rea" -> "area" shape
+    // (valid prev + invalid cur).
+    if (prev_in_dict && cur_in_dict) return false;
 
     // Candidate 1-word or 2-word spans
     typedef struct {
@@ -919,6 +1038,17 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
     memset(cands, 0, sizeof cands);
     uint8_t ncand = 0;
     char tmp[KB_MAX_WORD + 2];
+
+    // v4.1.1: if the current word has an ADD-ONLY accent fix pending ("otimo" -> "ótimo"),
+    // a space-shift pair ("pão","tipo") is almost never the truth: skip pair candidates.
+    bool cur_accent_fix = false;
+    {
+        char fw2[KB_MAX_WORD + 1]; uint8_t fwl2 = 0;
+        if (!cur_in_dict && kb_words_find_edit1(options[0], typed_length, fw2, &fwl2) &&
+            accent_add_only(options[0], typed_length, fw2, fwl2)) {
+            cur_accent_fix = true;
+        }
+    }
 
     // 1) Merge: prev + cur ("als o" -> "also", "finishe d" -> "finished", "a rea" -> "area" + "are"!)
     uint8_t mlen = (uint8_t)(plen + typed_length);
@@ -938,7 +1068,7 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
     }
     // 2) Shift space RIGHT: (prev + cur[0]) + " " + cur[1:]  (tail may need a 1-edit fix:
     //    "reall ygreate" -> "really" + "greate"->"great", "me uamig" -> "meu" + "amig"->"amigo")
-    if (typed_length >= 2 && plen + 1 <= KB_MAX_WORD) {
+    if (typed_length >= 2 && plen + 1 <= KB_MAX_WORD && !cur_accent_fix) {
         memcpy(tmp, plow, plen); tmp[plen] = options[0][0];
         if (kb_words_has(tmp, (uint8_t)(plen + 1)) && ncand < 5) {
             bool w2_ok = kb_words_has(options[0] + 1, (uint8_t)(typed_length - 1));
@@ -970,7 +1100,8 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
         }
     }
     // 4) Dropped extra leading char matching end of prev word ("tudo obem" -> "tudo bem")
-    if (!cur_in_dict && prev_in_dict && typed_length >= 3 && options[0][0] == plow[plen - 1] && ncand < 5) {
+    if (!cur_in_dict && prev_in_dict && typed_length >= 3 && options[0][0] == plow[plen - 1] &&
+        ncand < 5 && !cur_accent_fix) {
         bool w2_ok = kb_words_has(options[0] + 1, (uint8_t)(typed_length - 1));
         bool w2_e1 = false;
         char w2[KB_MAX_WORD + 1]; uint8_t w2l = 0;
@@ -1004,8 +1135,34 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
         gru_v4_step(&pre_st, plow, plen, &mid);
         gru_v4_predict(&mid, &pr2);
         base_sc += gru_v4_score(&pr2, options[0], typed_length, kb_words_rank(options[0], typed_length));
-        if (!prev_in_dict) base_sc -= 5.0f;
-        if (!cur_in_dict) base_sc -= 5.0f;
+        // v4.1.1: an "invalid" word that has a clean single-word fix (accent / 1-edit) is
+        // probably just a typo, not half of a space-shift: score its FIXED form with a small
+        // typo penalty. Scoring the raw OOV string (-14 nats) let junk pairs like
+        // ("jogaram","útil") or ("pão","tipo") beat the real single-word fixes.
+        char fw[KB_MAX_WORD + 1]; uint8_t fwl = 0;
+        bool prev_fixable = !prev_in_dict && kb_words_find_edit1(plow, plen, fw, &fwl);
+        // v4.1.1: when the merge candidate IS the prev word's own 1-edit fix ("als o" ->
+        // "also" == fix("als") + absorbed "o"), the merge is almost certainly the truth:
+        // keep the raw -5 invalid penalty for prev instead of the fixed-form base.
+        if (ncand > 0 && !cands[0].is_pair && cands[0].l1 == fwl && memcmp(cands[0].w1, fw, fwl) == 0) {
+            prev_fixable = false;
+        }
+        if (prev_fixable) {
+            base_sc += gru_v4_score(&pr1, fw, fwl, kb_words_rank(fw, fwl)) - gru_v4_score(&pr1, plow, plen, 0) - 1.5f;
+        } else if (!prev_in_dict) {
+            base_sc -= 5.0f;
+        }
+        // v4.1.1: same rule for cur -- a merge candidate absorbs cur entirely ("a rea" ->
+        // "area"/"are"), so cur's own 1-edit fix must not outbid the merge.
+        bool cur_merge_absorbed = false;
+        for (uint8_t i = 0; i < ncand; i++) {
+            if (!cands[i].is_pair) { cur_merge_absorbed = true; break; }
+        }
+        if (!cur_in_dict && !cur_merge_absorbed && kb_words_find_edit1(options[0], typed_length, fw, &fwl)) {
+            base_sc += gru_v4_score(&pr2, fw, fwl, kb_words_rank(fw, fwl)) - gru_v4_score(&pr2, options[0], typed_length, 0) - 1.5f;
+        } else if (!cur_in_dict) {
+            base_sc -= 5.0f;
+        }
     }
 
     int best_i = -1;
@@ -1033,6 +1190,10 @@ static bool try_space_shift(uint16_t from, bool cur_in_dict) {
             }
         }
         if (cands[i].w2_edit1) sc -= 1.5f;  // tail needed a 1-edit fix: require stronger GRU gain
+        // v4.1.1: a pair candidate that ALTERS a valid prev word ("the maret" -> "them are")
+        // destroys a real word the user typed correctly: require much stronger evidence.
+        if (cands[i].is_pair && prev_in_dict &&
+            (cands[i].l1 != plen || memcmp(cands[i].w1, plow, plen) != 0)) sc -= 3.5f;
         if (sc > best_sc) { best_sc = sc; best_i = (int)i; }
     }
     if (best_i < 0) return false;
@@ -1152,7 +1313,7 @@ static void consider(const char *word, uint8_t length, uint8_t rank) {
     }
 
     if (w0 != t0) return;
-    bool is_acc = pt && accent_only_match(options[0], option_length[0], word, length);
+    bool is_acc = pt && accent_add_only(options[0], option_length[0], word, length);
     bool is_one = !is_acc && one_edit_stripped(options[0], option_length[0], word, length, pt);
     if (is_acc || is_one) {
         for (uint8_t i = 1; i < option_count; i++) {
@@ -1189,7 +1350,7 @@ static void finish_scan_and_score(void) {
     job = JOB_IDLE;
 #ifdef V4_DEBUG
     fprintf(stderr, "[scan] typed=%s n1=%u n2=%u lang=%d\n", options[0], option_count, option2_count, (int)active_lang);
-    for (uint8_t i = 1; i < option_count && i < 6; i++) fprintf(stderr, "   cand%d=%s rank=%u edits=%u\n", i, options[i], option_rank[i], option_edits[i]);
+    for (uint8_t i = 1; i < option_count; i++) fprintf(stderr, "   cand%d=%s rank=%u edits=%u\n", i, options[i], option_rank[i], option_edits[i]);
     for (uint8_t i = 0; i < option2_count && i < 4; i++) fprintf(stderr, "   opt2=%s rank=%u edits=%u\n", options2[i], option2_rank[i], option2_edits[i]);
 #endif
     if (option_count == 1 && option2_count > 0) {
@@ -1242,10 +1403,13 @@ static void finish_scan_and_score(void) {
         option_edits[j] = te;
     }
 
-    // Never fast-fix by merely chopping a trailing 's' or 'r'
+    // Never fast-fix by merely chopping a trailing 's' or 'r' -- but only when the TYPED word is
+    // itself valid (protects rare plurals / PT infinitives like "censurar"); junk like "printr"
+    // (real fix: "printer") must stay fixable.
     bool chops_sr = (option_count >= 2 && typed_length == option_length[1] + 1 &&
                      memcmp(options[0], options[1], option_length[1]) == 0 &&
-                     (options[0][typed_length - 1] == 's' || options[0][typed_length - 1] == 'r'));
+                     (options[0][typed_length - 1] == 's' || options[0][typed_length - 1] == 'r') &&
+                     kb_words_has(options[0], typed_length));
 
     // Loanword + short-homograph guard: never blind-accent a word that is valid in the OTHER
     // language ("panic" stays "panic"; 1-3 letter EN/PT homographs "so"->"so", "no", "do", "as",
@@ -1253,20 +1417,66 @@ static void finish_scan_and_score(void) {
     bool other_lang_word = (active_lang == KB_LANG_PT) && option_edits[1] == 0 &&
                            lang_auto_other_dict_has(options[0], typed_length, active_lang);
 
+    // v4.1.1: a typed junk word that is a VALID English loanword ("boot", "support", "ranked",
+    // "gameplay" typed in PT mode) must never be edited into a PT near-match ("bot", "suporte"):
+    // block 1+ edit fixes too, not just blind accents.
+    if (active_lang == KB_LANG_PT && !other_lang_word && option_edits[1] >= 1 &&
+        lang_auto_other_tier1_has(options[0], typed_length, active_lang)) {
+        other_lang_word = true;
+    }
+
+    // v4.1.1: chop-vs-insert routing -- when the top candidate is merely a trailing chop of the
+    // typed word ("printr"->"print", "wanta"->"want") but another 1-edit candidate exists
+    // ("printer", "wants"), the fast Flash rank can't tell them apart: defer to the GRU, whose
+    // slip weights + bigram context resolve "the printer is working" vs "the print is working".
+    // Exception: a trailing DOUBLED char ("cedoo", "youu") is the classic double-tap signature:
+    // the chop IS the fix, commit it instantly.
+    bool chop_vs_ed1 = false;
+    if (option_count > 2 && option_edits[1] == 1 &&
+        is_deletion_of(options[0], typed_length, options[1], option_length[1]) &&
+        !(typed_length >= 2 && (uint8_t)options[0][typed_length - 1] == (uint8_t)options[0][typed_length - 2])) {
+        for (uint8_t i = 2; i < option_count; i++) {
+            if (option_edits[i] == 1) { chop_vs_ed1 = true; break; }
+        }
+    }
+
+    // v4.1.1: contraction guard -- if a candidate restores a dropped apostrophe ("we've" for
+    // "weve"), the Flash rank can pick a wrong real word ("were") first; let the GRU decide.
+    bool typed_has_apos_fast = false;
+    for (uint8_t i = 0; i < typed_length; i++) {
+        if (options[0][i] == '\'') { typed_has_apos_fast = true; break; }
+    }
+    bool contraction_cand = false;
+    if (!typed_has_apos_fast) {
+        for (uint8_t i = 1; i < option_count && i < 6; i++) {
+            for (uint8_t j = 0; j < option_length[i]; j++) {
+                if (options[i][j] == '\'') { contraction_cand = true; break; }
+            }
+            if (contraction_cand) break;
+        }
+    }
+
     // <2ms INSTANT FAST-PATH for unambiguous typos & PT auto-accents!
     bool fast_win = false;
-    if (!chops_sr && !other_lang_word && option_count == 2) {
+    if (!chops_sr && !other_lang_word && !chop_vs_ed1 && option_count == 2) {
         if (option_edits[1] == 0) fast_win = true;
         else if (option_edits[1] == 1 && option_rank[1] >= 35 && typed_length >= 3) fast_win = true;
         else if (option_edits[1] == 2 && option_rank[1] >= 50 && typed_length >= 6) fast_win = true;
         else if (option_edits[1] == 3 && option_rank[1] >= 45 && typed_length >= 7) fast_win = true;
-    } else if (!chops_sr && !other_lang_word && option_count > 2) {
+    } else if (!chops_sr && !other_lang_word && !chop_vs_ed1 && option_count > 2) {
         if (option_edits[1] == 0 && option_edits[2] > 0) fast_win = true;
-        else if (option_edits[1] <= 1 && option_rank[1] >= 115 && (fsc[1] - fsc[2]) >= 85 && typed_length >= 3) fast_win = true;
+        else if (option_edits[1] <= 1 && option_rank[1] >= 115 && (fsc[1] - fsc[2]) >= 40 && typed_length >= 3) fast_win = true;
         else if (option_edits[1] == 2 && option_edits[2] == 3 && option_rank[1] >= 55 && typed_length >= 7) fast_win = true;
         else if (option_edits[1] == 3 && option_rank[1] >= 75 && (fsc[1] - fsc[2]) >= 40 && typed_length >= 7) fast_win = true;
     }
 
+    if (fast_win && contraction_cand) {
+        bool winner_is_contraction = false;
+        for (uint8_t j = 0; j < option_length[1]; j++) {
+            if (options[1][j] == '\'') { winner_is_contraction = true; break; }
+        }
+        if (!winner_is_contraction) fast_win = false;  // defer: GRU applies the contraction prior
+    }
     if (fast_win) {
         char fixed[KB_MAX_TEXT + 1];
         uint8_t fl = option_length[1];
@@ -1290,9 +1500,24 @@ static void finish_scan_and_score(void) {
 
     // Unknown typed word has OOV log-prob penalty (-14.5 baseline)
     // v4.1 learner: user dictionary boosts words the user keeps reverting to
-    float keep_lp = (have_gru ? (gru_v4_score(&pr, options[0], typed_length, 0) - 3.5f) : -14.0f)
+    float keep_lp = (have_gru ? (gru_v4_score(&pr, options[0], typed_length, 0) - 5.0f) : -14.0f)
                     + ms_learn_word_bonus(options[0], typed_length);
     scores[0] = keep_lp;
+    // v4.1.1: if any candidate is a trailing chop of the typed word ("printr"->"print"),
+    // candidates that COMPLETE the typed word ("printer") keep a char the user typed on
+    // purpose: a modest bonus lets the GRU + bigram context pick them over the chop.
+    bool any_deletion_cand = false;
+    bool typed_has_apos = false;
+    for (uint8_t i = 0; i < typed_length; i++) {
+        if (options[0][i] == '\'') { typed_has_apos = true; break; }
+    }
+    for (uint8_t i = 1; i < n_sc; i++) {
+        if (option_edits[i] == 1 &&
+            is_deletion_of(options[0], typed_length, options[i], option_length[i])) {
+            any_deletion_cand = true;
+            break;
+        }
+    }
     uint8_t best_i = 0;
     float top = scores[0];
     for (uint8_t i = 1; i < n_sc; i++) {
@@ -1303,6 +1528,17 @@ static void finish_scan_and_score(void) {
         if (plow_len) lp += ms_learn_bigram_bonus(plow, plow_len, options[i], option_length[i]);
         lp += ms_learn_motor_bonus(options[0], option_length[0], options[i], option_length[i],
                                    ms_learn_flight_ms());
+        if (any_deletion_cand && option_edits[i] == 1) {
+            // a deletion candidate silently drops a typed char; candidates that keep every
+            // typed char (insertion / transposition / substitution) are more plausible
+            if (option_length[i] == typed_length + 1) lp += 1.5f;
+            else if (option_length[i] == typed_length) lp += 1.0f;
+        }
+        if (!typed_has_apos) {
+            for (uint8_t j = 0; j < option_length[i]; j++) {
+                if (options[i][j] == '\'') { lp += 1.5f; break; }  // contraction ("weve" -> "we've")
+            }
+        }
         scores[i] = lp + sw;
         if (scores[i] > top) { top = scores[i]; best_i = i; }
     }
@@ -1353,6 +1589,15 @@ static void finish_scan_and_score(void) {
         memcpy(lcands[ln], options[bi], option_length[bi]); lcands[ln][option_length[bi]] = 0;
         lcl[ln] = option_length[bi]; lcr[ln] = option_rank[bi];
         lmo[ln] = slip_weight_of(options[0], typed_length, options[bi], option_length[bi], option_edits[bi]);
+        if (any_deletion_cand && option_edits[bi] == 1) {
+            if (option_length[bi] == typed_length + 1) lmo[ln] += 1.5f;
+            else if (option_length[bi] == typed_length) lmo[ln] += 1.0f;
+        }
+        if (!typed_has_apos) {
+            for (uint8_t j = 0; j < option_length[bi]; j++) {
+                if (options[bi][j] == '\'') { lmo[ln] += 1.5f; break; }
+            }
+        }
         ln++;
     }
     lat_push_and_maybe_commit(word_start, typed, typed_length, trigger_char, false, ln, lcands, lcl, lcr, lmo);
@@ -1384,12 +1629,26 @@ static void look(void) {
     two_edit_fix = false;
     option2_count = 0;
 
-    // v4.1: camelCase / PascalCase identifiers are code -> Syntax-Lock, never fix
-    for (uint8_t i = 1; i < typed_length; i++) {
-        if (ms_is_upper((uint8_t)typed[i]) && !ms_is_upper((uint8_t)typed[i - 1]) && ms_is_letter((uint8_t)typed[i - 1])) {
-            syntax_locked = true;
-            lat_reset();
-            return;
+    // v4.1: camelCase / PascalCase identifiers are code -> Syntax-Lock, never fix.
+    // v4.1.1: exempt known proper nouns ("GitHub", "macOS", "YouTube") -- they are prose,
+    // and freezing the whole line on them blocked legit fixes ("...no GitHub depoi do commit").
+    {
+        bool proper = false;
+        if (typed_length <= KB_MAX_WORD) {
+            char low[KB_MAX_WORD + 1], cap[KB_MAX_WORD + 1];
+            for (uint8_t i = 0; i < typed_length; i++) low[i] = (char)ms_tolower((uint8_t)typed[i]);
+            if (proper_cap_lookup(low, typed_length, cap) && memcmp(cap, typed, typed_length) == 0) {
+                proper = true;
+            }
+        }
+        if (!proper) {
+            for (uint8_t i = 1; i < typed_length; i++) {
+                if (ms_is_upper((uint8_t)typed[i]) && !ms_is_upper((uint8_t)typed[i - 1]) && ms_is_letter((uint8_t)typed[i - 1])) {
+                    syntax_locked = true;
+                    lat_reset();
+                    return;
+                }
+            }
         }
     }
 
@@ -1446,7 +1705,16 @@ static void look(void) {
 
     if (cur_in_dict) {
         // 3) Real word: check single-word contextual confusable group + defer into Viterbi lattice!
-        if ((word_start > 0 || trigger_char != ' ') && load_confusables() && gru_v4_ready() && lat_base_valid) {
+        // v4.1.1: word-1 confusables ("nos deveriamos", "esta tudo") also enter the lattice --
+        // right-hand context can still resolve them; only the IMMEDIATE left-context commit
+        // is gated on having a predecessor.
+        if (load_confusables() && gru_v4_ready() && lat_base_valid) {
+            bool have_left_ctx = (word_start > 0 || trigger_char != ' ');
+            // previous on-screen word (lowercased) for the PT homograph grammar priors
+            uint16_t ppos_l; uint8_t plen_l = 0;
+            char pbuf_l[KB_MAX_WORD + 1], plow_buf[KB_MAX_WORD + 1];
+            if (!find_prev_word(from, &ppos_l, &plen_l, pbuf_l, plow_buf)) plen_l = 0;
+            const uint8_t plow_len = plen_l;
             gru_pred_t pr;
             gru_v4_predict(lat_prev_state(lat_best_beam_idx()), &pr);
             float lp0 = gru_v4_score(&pr, options[0], typed_length, option_rank[0]);
@@ -1463,7 +1731,7 @@ static void look(void) {
             // v4.1: 1-2 letter confusables ("e"/"é", "a"/"há") need right-hand context --
             // defer them into the Viterbi lattice instead of committing on left context alone.
             bool short_conf = (typed_length <= 2);
-            if (best_i > 0 && !short_conf && gain >= KB_CONFUSABLE_MARGIN && gap >= 1.0f) {
+            if (have_left_ctx && best_i > 0 && !short_conf && gain >= KB_CONFUSABLE_MARGIN && gap >= 1.0f) {
                 char fixed[KB_MAX_TEXT + 1];
                 uint8_t fl = option_length[best_i];
                 memcpy(fixed, options[best_i], fl);
@@ -1493,7 +1761,20 @@ static void look(void) {
                 if (!bi) break;
                 used[bi] = true;
                 memcpy(lcands[ln], options[bi], option_length[bi]); lcands[ln][option_length[bi]] = 0;
-                lcl[ln] = option_length[bi]; lcr[ln] = option_rank[bi]; lmo[ln] = -2.0f;
+                lcl[ln] = option_length[bi]; lcr[ln] = option_rank[bi];
+                lmo[ln] = -2.0f + pt_homograph_prior(plow_buf, plow_len, options[bi], option_length[bi]);
+                // the user typed a dead-key accent: candidates that strip it ("às" -> "as")
+                // need to overcome a deliberate-typing prior
+                {
+                    bool typed_acc = false, cand_acc = false;
+                    for (uint8_t j = 0; j < typed_length; j++) {
+                        if (ms_is_accent_lower((uint8_t)options[0][j]) || ms_is_accent_upper((uint8_t)options[0][j])) { typed_acc = true; break; }
+                    }
+                    for (uint8_t j = 0; j < option_length[bi]; j++) {
+                        if (ms_is_accent_lower((uint8_t)options[bi][j]) || ms_is_accent_upper((uint8_t)options[bi][j])) { cand_acc = true; break; }
+                    }
+                    if (typed_acc && !cand_acc) lmo[ln] -= 2.0f;
+                }
                 ln++;
             }
             lat_push_and_maybe_commit(word_start, scr, typed_length, trigger_char, true, ln, lcands, lcl, lcr, lmo);
@@ -1504,6 +1785,16 @@ static void look(void) {
         char scr[KB_MAX_WORD + 1];
         maybe_auto_cap_inplace(scr);
         lat_push_single(word_start, scr, typed_length, options[0], kb_words_rank(options[0], typed_length), trigger_char);
+        return;
+    }
+
+    // v4.1.1: Tier-2 Bloom validity guard -- a rare but REAL inflected form ("levo",
+    // "volto", "ligaria", "atrase") must never be edited into a commoner near-match.
+    // The Bloom bans unaccented PT shortcuts ("nao", "voce"), so accent fixes are unaffected.
+    if (typed_length >= 2 && kb_words_bloom_has(options[0], typed_length)) {
+        char scr[KB_MAX_WORD + 1];
+        maybe_auto_cap_inplace(scr);
+        lat_push_single(word_start, scr, typed_length, options[0], 1, trigger_char);
         return;
     }
 
@@ -1556,7 +1847,7 @@ static void scan_step(void) {
     }
     if (scan_block < scan_end || accent_scan_block < accent_scan_end) return;
 
-    if (!scanning_extra_first && (option_count == 1 || typed_length <= 5) && extra_span_count > 0) {
+    if (!scanning_extra_first && extra_span_count > 0) {
         scanning_extra_first = true;
         extra_span_idx = 0;
     }
@@ -1639,7 +1930,9 @@ static void retro_fix_last_on_swap(void) {
         return;
     }
     if (handle_pt_pq()) return;
-    if (try_space_shift(start, false)) return;
+    // v4.1.1: pass the TRUE validity of the re-scanned word -- hardcoding false defeated the
+    // both-words-valid guard and let the retro path merge valid pairs ("ten so" -> PT "tenso")!
+    if (try_space_shift(start, kb_words_has(options[0], wlen))) return;
 
     // Full Tier-1 scan pipeline, run synchronously (~1-2 ms, once per language flip)
     uint8_t first_ascii = ms_strip_accent((uint8_t)options[0][0]);
