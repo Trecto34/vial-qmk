@@ -21,8 +21,5 @@
 #define KVM_SHARED_EP_BOOT_MOUSE
 #define KVM_RAW_BOOT_KEYBOARD
 
-// makes-sense 169K-param distilled Q8 (MKS1) character-level transformer shape (11.8 ms/step, 100% SRAM)
-#define MS_MAX_WIDTH 48
-#define MS_MAX_LAYERS 6
-#define MS_MAX_HIDDEN 128
-#define MS_MODEL_RAM_BYTES 170000
+// makes-sense v4: unified bilingual 24d Zipf + 8K 3-gram Flash embeddings + 96d SRAM GRU (~38 KB RAM, ~1.1 ms/word)
+#define MS_V4_GRU 1

@@ -6,21 +6,27 @@
 #include "hardware/sync.h"
 #include "pico/platform.h"
 
+#include "gru_v4.h"
 #include "keyboard.h"
 #include "lang_auto.h"
-#include "model.h"
 #include "symbols.h"
 
-extern const uint8_t ms_model_en_data[], ms_words_en_data[], ms_bigrams_en_data[], ms_bloom_en_data[];
-extern const uint8_t ms_model_pt_data[], ms_words_pt_data[], ms_bigrams_pt_data[], ms_bloom_pt_data[];
-extern const uint8_t ms_guard_data[];
+extern const uint8_t ms_v4_model_data[];
+extern const uint8_t ms_words_en_data[], ms_bigrams_en_data[], ms_bloom_en_data[];
+extern const uint8_t ms_words_pt_data[], ms_bigrams_pt_data[], ms_bloom_pt_data[];
 
 // Gaming-safe thresholds (no manual gaming mode/layer needed):
 #define HELD_MS 320
 #define CHORD_MS 200
-#define KVM_KEY_DELAY_MS 2
+
+// Safe KVM + Wayland/Electron HID replay pacing (non-blocking TX queue on Core 0):
+#define KVM_KEY_HOLD_MS  5
+#define KVM_KEY_GAP_MS   2
+#define KVM_DEAD_HOLD_MS 7
+#define KVM_DEAD_GAP_MS  4
+
 #define MAX_HELD 8
-#define MAX_TAIL_CHARS 20
+#define MAX_TAIL_CHARS 24
 
 // ---------------------------------------------------------------------------
 // Core 1 lifecycle & RAM-resident flash-lockout (started by ChibiOS hal_lld!)
@@ -74,7 +80,7 @@ void rp2040_flash_lockout_exit(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Lock-free SPSC queues between Core 0 (QMK USB/matrix) and Core 1 (EN/PT S1)
+// Lock-free SPSC queues between Core 0 (QMK USB/matrix) and Core 1 (v4 GRU)
 // ---------------------------------------------------------------------------
 typedef enum {
     EVT_CHAR = 1,
@@ -133,7 +139,7 @@ static volatile uint8_t active_lang_v = KB_LANG_EN;
 
 // Benchmark result mailbox (Core 1 -> Core 0)
 static volatile bool stat_ready = false;
-static volatile uint32_t stat_fast_ms = 0;
+static volatile uint32_t stat_fast_us = 0;
 static volatile uint8_t stat_profile = PROF_AUTO;
 static volatile uint8_t stat_lang = KB_LANG_EN;
 
@@ -144,10 +150,39 @@ typedef struct {
     bool is_char;
 } seq_rec_t;
 
-#define SEQ_RING_SIZE 32
+#define SEQ_RING_SIZE 64
 #define SEQ_RING_MASK (SEQ_RING_SIZE - 1)
 static seq_rec_t seq_ring[SEQ_RING_SIZE];
 static uint32_t core0_seq = 0;
+
+// Core 0 non-blocking HID replay TX queue (keeps 1000 Hz matrix scan alive during 5-7ms KVM replay!)
+typedef struct {
+    uint8_t kc;
+    uint8_t shift;
+    uint8_t hold_ms;
+    uint8_t gap_ms;
+} tx_op_t;
+
+#define TX_OPS_SIZE 256
+#define TX_OPS_MASK (TX_OPS_SIZE - 1)
+static tx_op_t tx_ops[TX_OPS_SIZE];
+static uint16_t tx_head = 0;
+static uint16_t tx_tail = 0;
+
+enum { TX_IDLE = 0, TX_DOWN = 1, TX_GAP = 2 };
+static uint8_t tx_state = TX_IDLE;
+static bool tx_active = false;
+static uint32_t tx_at = 0;
+static tx_op_t tx_cur;
+static uint8_t tx_user_mods = 0;
+
+#define TX_SWALLOWED_MAX 16
+typedef struct {
+    uint8_t row;
+    uint8_t col;
+    bool active;
+} tx_swallow_t;
+static tx_swallow_t tx_swallowed[TX_SWALLOWED_MAX];
 
 // Core 0 held-key tracker (by physical matrix row/col so layer changes never stick)
 typedef struct {
@@ -243,33 +278,33 @@ static __attribute__((noinline)) bool core1_switch_profile(ms_profile_t prof) {
     active_lang_v = (uint8_t)lang;
     __dmb();
     if (lang == KB_LANG_PT) {
-        bool r = kb_open_lang(ms_model_pt_data, ms_words_pt_data, ms_guard_data, KB_LANG_PT);
-        kb_set_bigrams(ms_bigrams_pt_data);
-        kb_set_bloom(ms_bloom_pt_data);
-        return r;
+        return kb_open_v4(ms_v4_model_data, ms_words_pt_data, ms_bigrams_pt_data, ms_bloom_pt_data, KB_LANG_PT);
     }
-    bool r = kb_open_lang(ms_model_en_data, ms_words_en_data, ms_guard_data, KB_LANG_EN);
-    kb_set_bigrams(ms_bigrams_en_data);
-    kb_set_bloom(ms_bloom_en_data);
-    return r;
+    return kb_open_v4(ms_v4_model_data, ms_words_en_data, ms_bigrams_en_data, ms_bloom_en_data, KB_LANG_EN);
 }
 
 static __attribute__((noinline)) void core1_run_stat(void) {
-    static float next_buf[MS_SYMBOLS];
     kb_key_other(rp_millis());
     kb_out_t dummy;
     while (kb_output(&dummy)) {}
 
-    ms_set_fast_matmul(true);
-    ms_truncate(0);
-    uint32_t t0 = timer_hw->timerawl;
-    for (uint8_t i = 0; i < 64; i++) ms_step((uint8_t)(17 + i % 26), next_buf);
-    uint32_t fast_us = timer_hw->timerawl - t0;
+    gru_state_t st;
+    gru_pred_t pr;
+    gru_v4_reset_bos(&st);
+    volatile float sink = 0.0f;
 
-    ms_truncate(0);
+    uint32_t t0 = timer_hw->timerawl;
+    for (uint16_t i = 0; i < 64; i++) {
+        gru_v4_predict(&st, &pr);
+        sink += gru_v4_score_id(&pr, (uint16_t)(16u + (i & 31u)));
+        gru_v4_step_id(&st, (uint16_t)(16u + (i & 31u)), &st);
+    }
+    uint32_t fast_us = timer_hw->timerawl - t0;
+    (void)sink;
+
     kb_new_line();
 
-    stat_fast_ms = fast_us / 1000u;
+    stat_fast_us = fast_us;
     stat_profile = active_profile;
     stat_lang = active_lang_v;
     __dmb();
@@ -303,20 +338,17 @@ void ms_core1_entry(void) {
                         kb_lang_t cur = (kb_lang_t)active_lang_v;
                         kb_lang_t want = lang_auto_on_char(ev.ch, ev.now, cur);
                         if (want != cur) {
-                            const uint8_t *m = (want == KB_LANG_PT) ? ms_model_pt_data : ms_model_en_data;
                             const uint8_t *w = (want == KB_LANG_PT) ? ms_words_pt_data : ms_words_en_data;
                             const uint8_t *bg = (want == KB_LANG_PT) ? ms_bigrams_pt_data : ms_bigrams_en_data;
                             const uint8_t *bl = (want == KB_LANG_PT) ? ms_bloom_pt_data : ms_bloom_en_data;
-                            if (kb_swap_lang(m, w, want)) {
-                                kb_set_bigrams(bg);
-                                kb_set_bloom(bl);
+                            if (kb_swap_lang_v4(w, bg, bl, want)) {
                                 active_lang_v = (uint8_t)want;
                                 __dmb();
                             }
                         }
                     }
+                    active_fix_seq = ev.seq;
                     kb_key_char(ev.ch, ev.now);
-                    if (kb_fixing()) active_fix_seq = ev.seq;
                     break;
                 case EVT_BSPC:
                     lang_auto_backspace();
@@ -324,6 +356,7 @@ void ms_core1_entry(void) {
                     break;
                 case EVT_ENTER:
                     lang_auto_reset();
+                    active_fix_seq = ev.seq;
                     kb_key_enter(ev.now);
                     break;
                 case EVT_OTHER:
@@ -367,10 +400,14 @@ void ms_core1_entry(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Core 0 QMK / ABNT2 dead-key & accent glue
+// Core 0 QMK / ABNT2 dead-key, accent & non-blocking KVM TX engine
 // ---------------------------------------------------------------------------
 static bool is_modifier_kc(uint16_t kc) {
     return (kc >= KC_LEFT_CTRL && kc <= KC_RIGHT_GUI) || IS_QK_ONE_SHOT_MOD(kc);
+}
+
+static bool is_plain_mod_kc(uint16_t kc) {
+    return (kc >= KC_LEFT_CTRL && kc <= KC_RIGHT_GUI);
 }
 
 static bool is_layer_kc(uint16_t kc) {
@@ -422,53 +459,154 @@ static uint8_t typed_char_abnt2(uint16_t keycode, bool shift) {
     return 0;
 }
 
-static void tap_shifted(uint16_t kc, bool shift) {
-    if (shift) register_code(KC_LSFT);
-    tap_code_delay(kc, KVM_KEY_DELAY_MS);
-    if (shift) unregister_code(KC_LSFT);
+static uint16_t tx_free_slots(void) {
+    return (uint16_t)((tx_tail - tx_head - 1) & TX_OPS_MASK);
 }
 
-static void send_abnt2_accent(uint8_t code) {
-    bool upper = ms_is_accent_upper(code);
-    uint8_t lo = upper ? (uint8_t)(code - MS_CH_UPPER_BIT) : code;
-    switch (lo) {
-        case MS_CH_C_CED:   tap_shifted(KC_SCLN, upper); return;
-        case MS_CH_A_ACUTE: tap_shifted(KC_LBRC, false); tap_shifted(KC_A, upper); return;
-        case MS_CH_E_ACUTE: tap_shifted(KC_LBRC, false); tap_shifted(KC_E, upper); return;
-        case MS_CH_I_ACUTE: tap_shifted(KC_LBRC, false); tap_shifted(KC_I, upper); return;
-        case MS_CH_O_ACUTE: tap_shifted(KC_LBRC, false); tap_shifted(KC_O, upper); return;
-        case MS_CH_U_ACUTE: tap_shifted(KC_LBRC, false); tap_shifted(KC_U, upper); return;
-        case MS_CH_A_GRAVE: tap_shifted(KC_LBRC, true);  tap_shifted(KC_A, upper); return;
-        case MS_CH_A_TILDE: tap_shifted(KC_QUOT, false); tap_shifted(KC_A, upper); return;
-        case MS_CH_O_TILDE: tap_shifted(KC_QUOT, false); tap_shifted(KC_O, upper); return;
-        case MS_CH_A_CIRC:  tap_shifted(KC_QUOT, true);  tap_shifted(KC_A, upper); return;
-        case MS_CH_E_CIRC:  tap_shifted(KC_QUOT, true);  tap_shifted(KC_E, upper); return;
-        case MS_CH_O_CIRC:  tap_shifted(KC_QUOT, true);  tap_shifted(KC_O, upper); return;
+static void tx_push_op(uint8_t kc, bool shift, uint8_t hold_ms, uint8_t gap_ms) {
+    uint16_t next_h = (uint16_t)((tx_head + 1) & TX_OPS_MASK);
+    if (next_h == tx_tail) return;
+    tx_ops[tx_head].kc = kc;
+    tx_ops[tx_head].shift = shift ? 1 : 0;
+    tx_ops[tx_head].hold_ms = hold_ms;
+    tx_ops[tx_head].gap_ms = gap_ms;
+    tx_head = next_h;
+}
+
+static void tx_push_abnt2_char(uint8_t c) {
+    if (ms_is_accent_lower(c) || ms_is_accent_upper(c)) {
+        bool upper = ms_is_accent_upper(c);
+        uint8_t lo = upper ? (uint8_t)(c - MS_CH_UPPER_BIT) : c;
+        switch (lo) {
+            case MS_CH_C_CED:   tx_push_op(KC_SCLN, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_A_ACUTE: tx_push_op(KC_LBRC, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_A, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_E_ACUTE: tx_push_op(KC_LBRC, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_E, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_I_ACUTE: tx_push_op(KC_LBRC, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_I, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_O_ACUTE: tx_push_op(KC_LBRC, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_O, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_U_ACUTE: tx_push_op(KC_LBRC, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_U, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_A_GRAVE: tx_push_op(KC_LBRC, true,  KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_A, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_A_TILDE: tx_push_op(KC_QUOT, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_A, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_O_TILDE: tx_push_op(KC_QUOT, false, KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_O, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_A_CIRC:  tx_push_op(KC_QUOT, true,  KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_A, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_E_CIRC:  tx_push_op(KC_QUOT, true,  KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_E, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+            case MS_CH_O_CIRC:  tx_push_op(KC_QUOT, true,  KVM_DEAD_HOLD_MS, KVM_DEAD_GAP_MS); tx_push_op(KC_O, upper, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return;
+        }
+        return;
+    }
+    if (c >= 'a' && c <= 'z') { tx_push_op((uint8_t)(KC_A + (c - 'a')), false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return; }
+    if (c >= 'A' && c <= 'Z') { tx_push_op((uint8_t)(KC_A + (c - 'A')), true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return; }
+    if (c >= '1' && c <= '9') { tx_push_op((uint8_t)(KC_1 + (c - '1')), false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return; }
+    if (c == '0') { tx_push_op(KC_0, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); return; }
+    switch (c) {
+        case ' ':  tx_push_op(KC_SPC,  false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '\n': tx_push_op(KC_ENT,  false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '-':  tx_push_op(KC_MINS, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '_':  tx_push_op(KC_MINS, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '=':  tx_push_op(KC_EQL,  false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '+':  tx_push_op(KC_EQL,  true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '[':  tx_push_op(KC_RBRC, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '{':  tx_push_op(KC_RBRC, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case ']':  tx_push_op(KC_BSLS, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '}':  tx_push_op(KC_BSLS, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '\\': tx_push_op(KC_NUBS, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '|':  tx_push_op(KC_NUBS, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case ';':  tx_push_op(KC_SLSH, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case ':':  tx_push_op(KC_SLSH, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '\'': tx_push_op(KC_GRV,  false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '"':  tx_push_op(KC_GRV,  true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case ',':  tx_push_op(KC_COMM, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '<':  tx_push_op(KC_COMM, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '.':  tx_push_op(KC_DOT,  false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '>':  tx_push_op(KC_DOT,  true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '/':  tx_push_op(KC_INT1, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '?':  tx_push_op(KC_INT1, true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '!':  tx_push_op(KC_1,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '@':  tx_push_op(KC_2,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '#':  tx_push_op(KC_3,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '$':  tx_push_op(KC_4,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '%':  tx_push_op(KC_5,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '&':  tx_push_op(KC_7,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '*':  tx_push_op(KC_8,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case '(':  tx_push_op(KC_9,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
+        case ')':  tx_push_op(KC_0,    true,  KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); break;
     }
 }
 
-static void send_abnt2_text(const char *s) {
-    for (; *s; s++) {
-        uint8_t c = (uint8_t)*s;
-        if (ms_is_accent_lower(c) || ms_is_accent_upper(c)) {
-            send_abnt2_accent(c);
-        } else if (c == '\'') {
-            tap_code_delay(KC_GRV, KVM_KEY_DELAY_MS);
-        } else if (c == '"') {
-            tap_shifted(KC_GRV, true);
-        } else if (c == ';') {
-            tap_code_delay(KC_SLSH, KVM_KEY_DELAY_MS);
-        } else if (c == ':') {
-            tap_shifted(KC_SLSH, true);
-        } else if (c == '/') {
-            tap_code_delay(KC_INT1, KVM_KEY_DELAY_MS);
-        } else if (c == '?') {
-            tap_shifted(KC_INT1, true);
-        } else {
-            char buf[2] = {(char)c, 0};
-            send_string_with_delay(buf, KVM_KEY_DELAY_MS);
+static void tx_push_abnt2_text(const char *s) {
+    for (; *s; s++) tx_push_abnt2_char((uint8_t)*s);
+}
+
+static void tx_begin_if_needed(void) {
+    if (tx_active) return;
+    tx_user_mods = get_mods();
+    clear_mods();
+    clear_weak_mods();
+    send_keyboard_report();
+    tx_active = true;
+    tx_state = TX_IDLE;
+}
+
+static void tx_work(void) {
+    if (!tx_active) return;
+
+    if (tx_state == TX_DOWN) {
+        if (timer_elapsed32(tx_at) < tx_cur.hold_ms) return;
+        unregister_code(tx_cur.kc);
+        if (tx_cur.shift) unregister_code(KC_LSFT);
+        tx_at = timer_read32();
+        tx_state = TX_GAP;
+        return;
+    }
+
+    if (tx_state == TX_GAP) {
+        if (timer_elapsed32(tx_at) < tx_cur.gap_ms) return;
+        tx_state = TX_IDLE;
+    }
+
+    if (tx_tail != tx_head) {
+        tx_cur = tx_ops[tx_tail];
+        tx_tail = (uint16_t)((tx_tail + 1) & TX_OPS_MASK);
+        if (tx_cur.shift) register_code(KC_LSFT);
+        register_code(tx_cur.kc);
+        tx_at = timer_read32();
+        tx_state = TX_DOWN;
+        return;
+    }
+
+    // Queue drained: restore physical modifiers cleanly
+    tx_active = false;
+    tx_state = TX_IDLE;
+    set_mods(tx_user_mods);
+    clear_weak_mods();
+    send_keyboard_report();
+}
+
+static void tx_flush_sync(void) {
+    while (tx_active) {
+        tx_work();
+        if (tx_active) wait_ms(1);
+    }
+}
+
+static void tx_swallow_add(uint8_t row, uint8_t col) {
+    for (uint8_t i = 0; i < TX_SWALLOWED_MAX; i++) {
+        if (!tx_swallowed[i].active) {
+            tx_swallowed[i].row = row;
+            tx_swallowed[i].col = col;
+            tx_swallowed[i].active = true;
+            return;
         }
     }
+}
+
+static bool tx_swallow_remove(uint8_t row, uint8_t col) {
+    for (uint8_t i = 0; i < TX_SWALLOWED_MAX; i++) {
+        if (tx_swallowed[i].active && tx_swallowed[i].row == row && tx_swallowed[i].col == col) {
+            tx_swallowed[i].active = false;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void held_press(uint8_t row, uint8_t col, uint32_t now) {
@@ -517,9 +655,13 @@ void ms_qmk_init(void) {
     if (!is_keyboard_master()) return;
     memset(held, 0, sizeof held);
     memset(seq_ring, 0, sizeof seq_ring);
+    memset(tx_swallowed, 0, sizeof tx_swallowed);
     held_count = 0;
     core0_seq = 0;
     pending_dead = DEAD_NONE;
+    tx_head = tx_tail = 0;
+    tx_active = false;
+    tx_state = TX_IDLE;
     core1_go = true;
     __dmb();
 }
@@ -540,7 +682,59 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
             record_seq(0, false);
             push_evt(EVT_OTHER, 0, core0_seq, now);
         }
+        if (tx_swallow_remove(record->event.key.row, record->event.key.col)) {
+            return false;
+        }
+        if (tx_active && is_plain_mod_kc(keycode)) {
+            tx_user_mods &= (uint8_t)~MOD_BIT(keycode);
+            return false;
+        }
         return !ours;
+    }
+
+    // While non-blocking KVM HID replay is in progress, splice incoming user keys cleanly onto the TX queue!
+    if (tx_active) {
+        if (is_plain_mod_kc(keycode)) {
+            tx_user_mods |= MOD_BIT(keycode);
+            return false;
+        }
+        uint16_t tkc = keycode;
+        if (IS_QK_MOD_TAP(tkc) || IS_QK_LAYER_TAP(tkc)) {
+            if (record->tap.count == 0) return true;
+            tkc = tkc & 0xFF;
+        }
+        if (is_layer_kc(tkc)) return true;
+
+        bool caps_on = host_keyboard_led_state().caps_lock;
+#ifdef CAPS_WORD_ENABLE
+        caps_on = caps_on || is_caps_word_on();
+#endif
+        bool shift = (tx_user_mods & MOD_MASK_SHIFT) != 0;
+        bool other_mods = (tx_user_mods & ~MOD_MASK_SHIFT) != 0;
+
+        if (!ours && !other_mods && !caps_on && pending_dead == DEAD_NONE && tx_free_slots() >= 4) {
+            if (tkc == KC_ENT) {
+                held_press(record->event.key.row, record->event.key.col, now);
+                tx_swallow_add(record->event.key.row, record->event.key.col);
+                tx_push_op(KC_ENT, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS);
+                undo_valid = false;
+                record_seq(0, false);
+                push_evt(EVT_ENTER, 0, core0_seq, now);
+                return false;
+            }
+            uint8_t c = typed_char_abnt2(tkc, shift);
+            if (c) {
+                held_press(record->event.key.row, record->event.key.col, now);
+                tx_swallow_add(record->event.key.row, record->event.key.col);
+                tx_push_abnt2_char(c);
+                undo_valid = false;
+                record_seq((char)c, true);
+                push_evt(EVT_CHAR, (char)c, core0_seq, now);
+                return false;
+            }
+        }
+        // Non-char / Backspace / dead key / Ctrl shortcut / special key: finish replay cleanly first
+        tx_flush_sync();
     }
 
     if (ours) {
@@ -615,18 +809,10 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         undo_valid = false;
         pending_dead = DEAD_NONE;
 
-        uint8_t saved_mods = get_mods();
-        uint8_t saved_weak = get_weak_mods();
-        clear_mods();
-        clear_weak_mods();
-        send_keyboard_report();
-
-        for (uint8_t i = 0; i < undo_bspc_len; i++) tap_code_delay(KC_BSPC, KVM_KEY_DELAY_MS);
-        send_abnt2_text(undo_orig_full);
-
-        set_mods(saved_mods);
-        set_weak_mods(saved_weak);
-        send_keyboard_report();
+        tx_begin_if_needed();
+        for (uint8_t i = 0; i < undo_bspc_len; i++) tx_push_op(KC_BSPC, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS);
+        tx_push_abnt2_text(undo_orig_full);
+        tx_work();
 
         memcpy(undo_mb_orig, undo_orig_base, sizeof undo_mb_orig);
         undo_mb_fixed_len = undo_fixed_len;
@@ -681,16 +867,12 @@ static void emit_fix(const ms_fix_msg_t *msg) {
     }
     tail[delta] = 0;
 
-    uint8_t mods = get_mods();
-    uint8_t weak = get_weak_mods();
-    clear_mods();
-    clear_weak_mods();
-    send_keyboard_report();
-
+    tx_begin_if_needed();
     uint8_t total_bspc = (uint8_t)(msg->bspc + delta);
-    for (uint8_t i = 0; i < total_bspc; i++) tap_code_delay(KC_BSPC, KVM_KEY_DELAY_MS);
-    send_abnt2_text(msg->text);
-    if (delta > 0) send_abnt2_text(tail);
+    for (uint8_t i = 0; i < total_bspc; i++) tx_push_op(KC_BSPC, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS);
+    tx_push_abnt2_text(msg->text);
+    if (delta > 0) tx_push_abnt2_text(tail);
+    tx_work();
 
     // Arm 1-tap Backspace undo window so user can immediately revert + ignore this fix
     if (msg->orig[0] != 0) {
@@ -705,14 +887,12 @@ static void emit_fix(const ms_fix_msg_t *msg) {
         if (delta > 0) memcpy(undo_orig_full + olen, tail, delta);
         undo_orig_full[olen + delta] = 0;
     }
-
-    set_mods(mods);
-    set_weak_mods(weak);
-    send_keyboard_report();
 }
 
 void ms_qmk_work(void) {
     if (!is_keyboard_master() || !core1_go) return;
+
+    tx_work();
 
     if (held_count > 0 && !held_invalidated && held_exceeded()) {
         held_invalidated = true;
@@ -732,26 +912,29 @@ void ms_qmk_work(void) {
     if (stat_ready) {
         stat_ready = false;
         __dmb();
-        uint8_t mods = get_mods();
-        uint8_t weak = get_weak_mods();
-        clear_mods();
-        clear_weak_mods();
-        send_keyboard_report();
 
         const char *mode_str = (stat_profile == PROF_AUTO)
                                    ? (stat_lang == KB_LANG_PT ? "auto(pt-br)" : "auto(en)")
                                    : (stat_profile == PROF_PT)  ? "pt-br"
                                    : (stat_profile == PROF_EN)  ? "en"
                                                                 : "off";
-        send_abnt2_text("makes-sense v3 S1 (core1 240MHz): 64 steps=");
-        send_abnt2_text(get_u16_str((uint16_t)stat_fast_ms, '0'));
-        send_abnt2_text("ms lang=");
-        send_abnt2_text(mode_str);
-        send_abnt2_text("\n");
+        uint32_t total_ms = stat_fast_us / 1000u;
+        uint32_t per_w_x10 = (stat_fast_us + 3200u) / 6400u;  // tenths of ms per word
+        char pw[8];
+        pw[0] = (char)('0' + (per_w_x10 / 10u) % 10u);
+        pw[1] = '.';
+        pw[2] = (char)('0' + (per_w_x10 % 10u));
+        pw[3] = 0;
 
-        set_mods(mods);
-        set_weak_mods(weak);
-        send_keyboard_report();
+        tx_begin_if_needed();
+        tx_push_abnt2_text("makes-sense v4 GRU (core1 240MHz): 64w=");
+        tx_push_abnt2_text(get_u16_str((uint16_t)total_ms, '0'));
+        tx_push_abnt2_text("ms (");
+        tx_push_abnt2_text(pw);
+        tx_push_abnt2_text("ms/w) lang=");
+        tx_push_abnt2_text(mode_str);
+        tx_push_abnt2_text("\n");
+        tx_work();
     }
 }
 

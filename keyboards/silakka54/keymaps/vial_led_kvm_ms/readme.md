@@ -1,6 +1,23 @@
-# Silakka54 – Vial + LED + KVM + On-Keyboard Transformer Autocorrect (`vial_led_kvm_ms`)
+# Silakka54 – Vial + LED + KVM + On-Keyboard Autocorrect (`vial_led_kvm_ms`)
 
-Built on top of `vial_led_kvm_exp` (Vial, 8 layers, per-layer RP2040-Zero LED, UGREEN 50744 KVM support), this keymap runs **two 169K-parameter character-level Llama transformers** directly on the RP2040-Zero MCU — **English (`S1`)** and **Brazilian Portuguese (`S1`, PT-BR)** — with zero host software required.
+Built on top of `vial_led_kvm_exp` (Vial, 8 layers, per-layer RP2040-Zero LED, UGREEN 50744 KVM support), with zero host software required.
+
+## v4 – Unified Bilingual Word-Level GRU + Viterbi Lattice
+
+v4 replaces the two 169 KB character-level transformers (11.8 ms/step) with a **single unified bilingual word-level model** that fixes whole phrases:
+
+- **MKG4 model (775 KB Flash, 38 KB SRAM, ~1.1 ms/word @ 240 MHz):**
+  - **Zipf-split 24-dim int8 word embeddings** (16,384 top bilingual words incl. compound `por_que`/`por_quê` tokens) + **8,192 FastText-style char 3-gram buckets** (covers rare PT-BR inflections, slang, tech) — all in XIP Flash, 0 B SRAM.
+  - **Self-normalized 96-dim GRU** in SRAM (Q14 fixed-point, LUT sigmoid/tanh) with a dedicated **96-MAC logZ calibration head** so lattice Viterbi scores are true log-probabilities across branches.
+  - Trained (`makes-sense-ref/train_v4_gru.py`) with an explicit self-normalization penalty, Silakka54 motor-noise contrastive examples, 4-porquês, confusables, code-switching, and a do-no-harm KEEP objective.
+- **< 2 ms MKW3/MKBF fast-path** (unchanged from v3.1) instantly fixes unambiguous typos and PT auto-accents; ambiguous words (`pq`, `mny`, `phase`, `esta`) defer into a **5-word pipelined Viterbi lattice** (beam 3) whose right-hand context resolves them at the next word or sentence boundary (`the phase ends → the phrase ends`, `mny friend → my friend`).
+- **Retro-fix on language flip:** when AUTO mode switches EN ↔ PT-BR mid-sentence, the last committed unknown word is re-scanned with the new dictionary and fixed retroactively (`me uamig otudo be mcom voce? → meu amigo tudo bem com você?`).
+- **Loanword guard:** ≥5-letter words valid in the *other* language are never blind-accented (`panic` defers to the bilingual GRU, which picks contextually).
+- **Space-shift with 1-edit tails:** `reall ygreate → really great`, `me uamig → meu amigo` (tail word recovered via `kb_words_find_edit1`).
+- **Non-blocking 5–7 ms/key KVM replay TX queue** on Core 0 (keeps the 1000 Hz matrix scan alive during fix playback) + minimal-diff HID (only backspaces to the first changed character).
+- Memory: Flash 88.7% (236 KB free), SRAM statics 63 KB + 195 KB heap (the model is no longer heap-copied — ~170 KB more free heap than v3.1).
+
+## v3.1 – previous architecture (superseded)
 
 ## Highlights
 

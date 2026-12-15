@@ -201,11 +201,56 @@ bool kb_dict_has_edit1(const kb_dict_t *d, const char *word, uint8_t length) {
     uint16_t s, e;
     dict_span(d, first, &s, &e);
     if (scan_span_pred(d, s, e, word, length, true)) return true;
+    // First-letter slips/deletions live in the SECOND letter's span (nad->and, otudo->tudo, htere->there)
+    if (length >= 4) {
+        uint8_t second = ms_strip_accent((uint8_t)word[1]);
+        if (second >= 'a' && second <= 'z' && second != first) {
+            dict_span(d, second, &s, &e);
+            if (scan_span_pred(d, s, e, word, length, true)) return true;
+        }
+    }
     if (can_be_accented_start(first)) {
         dict_accent_span(d, &s, &e);
         if (scan_span_pred(d, s, e, word, length, true)) return true;
     }
     return false;
+}
+
+// Collect the highest-ranked dictionary word exactly 1 edit away (used by the space-shift fixer
+// so "reall ygreate" -> "really" + "greate"->"great" and "me uamig" -> "meu" + "amig"->"amigo").
+static struct { char typed[KB_MAX_WORD + 1]; char best[KB_MAX_WORD + 1]; uint8_t len, best_len, rank; bool found; } edit1_best;
+static void edit1_collect(const char *word, uint8_t length, uint8_t rank) {
+    if (edit1_best.found && rank <= edit1_best.rank) return;
+    if (is_edit1_unaccented(word, length, edit1_best.typed, edit1_best.len)) {
+        memcpy(edit1_best.best, word, length); edit1_best.best[length] = 0;
+        edit1_best.best_len = length;
+        edit1_best.rank = rank; edit1_best.found = true;
+    }
+}
+
+bool kb_words_find_edit1(const char *word, uint8_t length, char *out, uint8_t *out_len) {
+    if (length < 2 || length > KB_MAX_WORD) return false;
+    edit1_best.len = length; edit1_best.rank = 0; edit1_best.found = false;
+    memcpy(edit1_best.typed, word, length); edit1_best.typed[length] = 0;
+    uint8_t first = ms_strip_accent((uint8_t)word[0]);
+    uint16_t s, e;
+    dict_span(&active_dict, first, &s, &e);
+    for (uint16_t blk = s; blk < e; blk++) kb_words_read_block(blk, edit1_collect);
+    if (length >= 4) {
+        uint8_t second = ms_strip_accent((uint8_t)word[1]);
+        if (second >= 'a' && second <= 'z' && second != first) {
+            dict_span(&active_dict, second, &s, &e);
+            for (uint16_t blk = s; blk < e; blk++) kb_words_read_block(blk, edit1_collect);
+        }
+    }
+    if (can_be_accented_start(first)) {
+        dict_accent_span(&active_dict, &s, &e);
+        for (uint16_t blk = s; blk < e; blk++) kb_words_read_block(blk, edit1_collect);
+    }
+    if (!edit1_best.found) return false;
+    memcpy(out, edit1_best.best, edit1_best.best_len + 1);
+    *out_len = edit1_best.best_len;
+    return true;
 }
 
 // --- MKBF Tier-2 validity Bloom filter (0 B RAM, ~3 us O(1) lookup) ---

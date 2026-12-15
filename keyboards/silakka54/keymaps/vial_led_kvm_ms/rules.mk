@@ -6,10 +6,10 @@ LAYER_LOCK_ENABLE = yes
 RGBLIGHT_ENABLE = yes
 WS2812_DRIVER = vendor
 
-SRC += ms/ms_qmk.c ms/lang_auto.c ms/keyboard.c ms/words.c ms/guard.c ms/secrets.c ms/model.c \
-       ms/ms_model_en_data.c ms/ms_words_en_data.c ms/ms_bigrams_en_data.c ms/ms_bloom_en_data.c \
-       ms/ms_model_pt_data.c ms/ms_words_pt_data.c ms/ms_bigrams_pt_data.c ms/ms_bloom_pt_data.c \
-       ms/ms_guard_data.c
+SRC += ms/ms_qmk.c ms/lang_auto.c ms/keyboard.c ms/words.c ms/gru_v4.c \
+       ms/ms_v4_model_data.c \
+       ms/ms_words_en_data.c ms/ms_bigrams_en_data.c ms/ms_bloom_en_data.c \
+       ms/ms_words_pt_data.c ms/ms_bigrams_pt_data.c ms/ms_bloom_pt_data.c
 LTO_ENABLE = yes
 OPT = 2
 

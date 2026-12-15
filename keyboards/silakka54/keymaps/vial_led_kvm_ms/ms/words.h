@@ -19,6 +19,7 @@ uint8_t kb_dict_rank(const kb_dict_t *d, const char *word, uint8_t length);  // 
 bool kb_dict_has(const kb_dict_t *d, const char *word, uint8_t length);
 bool kb_dict_has_unaccented(const kb_dict_t *d, const char *word, uint8_t length);
 bool kb_dict_has_edit1(const kb_dict_t *d, const char *word, uint8_t length);
+bool kb_words_find_edit1(const char *word, uint8_t length, char *out, uint8_t *out_len);
 
 typedef struct {
     const uint8_t *bits;

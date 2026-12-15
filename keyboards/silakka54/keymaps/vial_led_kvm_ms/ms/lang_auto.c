@@ -117,6 +117,12 @@ bool lang_auto_init(const uint8_t *packed_en_words, const uint8_t *packed_pt_wor
     return ready;
 }
 
+// Is this word valid in the *inactive* language's Tier-1? (loanword guard: "panic", "real", "mmap"...)
+bool lang_auto_other_dict_has(const char *w, uint8_t len, kb_lang_t active_lang) {
+    if (!ready || len == 0 || len > KB_MAX_WORD) return false;
+    return kb_dict_has((active_lang == KB_LANG_PT) ? &en_dict : &pt_dict, w, len);
+}
+
 void lang_auto_set_blooms(const uint8_t *packed_en_bloom, const uint8_t *packed_pt_bloom) {
     kb_bloom_open(&en_bloom, packed_en_bloom);
     kb_bloom_open(&pt_bloom, packed_pt_bloom);
@@ -178,6 +184,10 @@ kb_lang_t lang_auto_on_char(char c, uint32_t now, kb_lang_t cur_lang) {
                 target = KB_LANG_PT;
             } else if (phrase_words == 1 && vote <= -2) {
                 target = KB_LANG_EN;
+            } else if (vote >= 3) {
+                target = KB_LANG_PT;  // unmistakable PT stopword ("tudo", "voce", "nao"...): flip even mid-sentence
+            } else if (vote <= -3) {
+                target = KB_LANG_EN;  // unmistakable EN stopword: flip even mid-sentence
             } else if (lang_bias >= 2) {
                 target = KB_LANG_PT;
             } else if (lang_bias <= -2) {
