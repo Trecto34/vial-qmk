@@ -92,7 +92,7 @@ def write_c_array(path: Path, sym: str, data: bytes, comment: str):
 JUNK = {
     "dont", "cant", "whats", "hes", "shes", "im", "ive", "doesnt", "wasnt", "didnt",
     "isnt", "arent", "wont", "lets", "thats", "theres", "youre", "couldnt", "shouldnt",
-    "weve", "theyre", "als", "adn", "cae", "idve",
+    "weve", "theyre", "als", "adn", "cae", "idve", "didn", "dind",
 }
 
 PT_BAN = {

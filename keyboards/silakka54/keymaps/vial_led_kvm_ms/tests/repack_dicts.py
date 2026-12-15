@@ -80,7 +80,7 @@ def main():
     # made the engine treat them as VALID words, blocking the apostrophe restore
     # ("i dont know" -> "i don't know"). These are never intended English words.
     pollution = ["dont", "cant", "whats", "hes", "shes", "im", "ive", "idve", "doesnt", "wasnt",
-                 "didnt", "isnt", "arent", "wont", "lets", "thats", "theres", "youre", "were",
+                 "didnt", "isnt", "arent", "wont", "lets", "thats", "theres", "youre", "were", "didn",
                  "als", "cae", "adn"]
     removed = [w for w in pollution if w.encode() in en]
     # NOTE: "were" and "well" are REAL words and stay; only true non-words go.

@@ -19,7 +19,7 @@ enum { KB_NEAR_KEY, KB_FAR_KEY, KB_SWAPPED, KB_MISSING, KB_DOUBLED, KB_EXTRA_NEA
 // v4.1: recalibrated for the word-level GRU. The old -6.2 nats (char-model scale) drowned the
 // GRU's compressed junk-vs-real-word gap and left word-final doubles/drops/swaps unfixed.
 static const float KB_SLIP_WEIGHT[KB_EDIT_KINDS] = {
-    -3.0f,   // near-key
+    -2.5f,   // near-key (v4.2: an adjacent fat-finger is exactly as likely as a double-tap)
     -4.5f,   // far-key
     -2.0f,   // swapped (transpositions are the most common typo)
     -2.5f,   // missing

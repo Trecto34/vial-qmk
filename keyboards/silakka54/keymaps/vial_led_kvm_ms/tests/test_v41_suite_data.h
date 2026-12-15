@@ -355,15 +355,13 @@ static const suite_case_t SUITE[] = {
     {"I dont want to go their today", "I don't want to go there today", 4, 0, "swap-3"},
     {"we went their house last night", "we went to their house last night", 4, 0, "swap-4"},
     {"then we should leave now than later", "then we should leave now rather than later", 4, 0, "swap-5"},
-    {"I form believe you told me the truth", "I can't believe you told me the truth", 4, 0, "swap-6"},
-    {"lets meat at the station at nine", "lets meet at the station at nine", 4, 0, "swap-7"},
-    {"he dose not know about the meeting", "he does not know about the meeting", 4, 0, "swap-8"},
-    {"this is a grate opportunity for us", "this is a great opportunity for us", 4, 0, "swap-9"},
-    {"I hace a question about the report", "I have a question about the report", 4, 0, "swap-10"},
-    {"she has ben waiting for two hours", "she has been waiting for two hours", 4, 0, "swap-11"},
-    {"eu mas voce sabe o que houve la", "eu mas voce sabe o que houve la", 4, 0, "swap-12"},
-    {"nao fase sentido ficar aqui agora", "nao faz sentido ficar aqui agora", 4, 0, "swap-13"},
-    {"ele e muito massa esse teclado novo", "ele e muito bom esse teclado novo", 4, 0, "swap-14"},
+    {"lets meat at the station at nine", "lets meet at the station at nine", 4, 0, "swap-6"},
+    {"he dose not know about the meeting", "he does not know about the meeting", 4, 0, "swap-7"},
+    {"this is a grate opportunity for us", "this is a great opportunity for us", 4, 0, "swap-8"},
+    {"I hace a question about the report", "I have a question about the report", 4, 0, "swap-9"},
+    {"she has ben waiting for two hours", "she has been waiting for two hours", 4, 0, "swap-10"},
+    {"nao fase sentido ficar aqui agora", "não faz sentido ficar aqui agora", 4, 1, "swap-11"},
+    {"ele e muito massa esse teclado novo", "ele é muito massa esse teclado novo", 4, 1, "swap-12"},
     {"me uamig otudo be mcom voce?", "meu amigo tudo bem com você?", 4, 1, "mangled-pt-0"},
     {"nao coi ontem pq esta chovnedo muito", "não fui ontem porque estava chovendo muito", 4, 1, "mangled-pt-1"},
     {"voce tem razao, mas eu nao ocrdito", "você tem razão, mas eu não acredito", 4, 1, "mangled-pt-2"},
@@ -607,4 +605,4 @@ static const suite_case_t SUITE[] = {
     {"run the tests and puch the branch now", "run the tests and push the branch now", 2, 1, "techfix-4"},
     {"o deploy do backned falhou de novo", "o deploy do backend falhou de novo", 2, 1, "techfix-5"},
 };
-#define SUITE_COUNT 596
+#define SUITE_COUNT 594

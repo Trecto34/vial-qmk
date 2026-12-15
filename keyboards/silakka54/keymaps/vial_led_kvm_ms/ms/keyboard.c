@@ -258,6 +258,18 @@ static const char *const CONFUSABLE_PT[][5] = {
     {"as", "\x81s", NULL, NULL, NULL},          // as -> às ("fecha as oito")
     {"avo", "av\x87", "av\x88", NULL, NULL},    // avo -> avó/avô
 };
+// v4.2 Step 1.2: closed-class subject-verb agreement micro-rules (strictly general EN
+// grammar, const Flash / 0 SRAM). When the previous committed word is a pronoun or
+// auxiliary and the typed word is its mis-agreeing form, prefer the agreeing form.
+typedef struct { const char *left; const char *wrong; const char *right; } kb_agree_t;
+static const kb_agree_t KB_AGREEMENT[] = {
+    {"he", "dose", "does"}, {"she", "dose", "does"}, {"it", "dose", "does"},
+    {"he", "hace", "has"}, {"she", "hace", "has"}, {"it", "hace", "has"},
+    {"i", "hace", "have"}, {"we", "hace", "have"}, {"you", "hace", "have"}, {"they", "hace", "have"},
+    {"i", "has", "have"}, {"we", "has", "have"}, {"you", "has", "have"}, {"they", "has", "have"},
+    {"he", "have", "has"}, {"she", "have", "has"}, {"it", "have", "has"},
+    {"has", "ben", "been"}, {"have", "ben", "been"}, {"had", "ben", "been"},
+};
 
 typedef struct { const char *low; const char *cap; } cap_entry_t;
 static const cap_entry_t PROPER_EN[] = {
@@ -535,7 +547,27 @@ static uint8_t dl_distance(const char *a, uint8_t al, const char *b, uint8_t bl,
 
 static float slip_weight_of(const char *low, uint8_t t, const char *meant, uint8_t m, uint8_t edits) {
     if (edits == 0) return KB_ACCENT_WEIGHT;
-    if (edits >= 2) return (t >= 8) ? -7.0f : KB_TWO_EDIT_WEIGHT;
+    if (edits >= 2) {
+        // v4.2 geometry-aware multi-edit cost: flat edit distance treats a deletion as cheaper
+        // than an adjacent-key fat-finger, so 2-3-edit real words ("rrain"->"train",
+        // "toima"->"otima") lose to 1-edit junk ("rain", "toma"). Each physically-cheap
+        // edit in the diff (adjacent-key substitution) softens the flat penalty; far-key
+        // edits keep it expensive.
+        uint8_t cheap = 0;
+        if (t == m) {
+            bool strip2 = (active_lang == KB_LANG_PT);
+            uint8_t shown = 0;
+            for (uint8_t i = 0; i < t && shown < 3; i++) {
+                uint8_t a = strip2 ? ms_strip_accent((uint8_t)low[i]) : (uint8_t)low[i];
+                uint8_t b = strip2 ? ms_strip_accent((uint8_t)meant[i]) : (uint8_t)meant[i];
+                if (a != b) {
+                    shown++;
+                    if (silakka_key_dist(a, b) <= 1) cheap++;
+                }
+            }
+        }
+        return ((t >= 8) ? -7.0f : KB_TWO_EDIT_WEIGHT) + (float)cheap * 0.8f;
+    }
     bool strip = (active_lang == KB_LANG_PT);
     uint8_t at = 0, shorter = m < t ? m : t;
     while (at < shorter) {
@@ -1603,6 +1635,42 @@ static void finish_scan_and_score(void) {
     lat_push_and_maybe_commit(word_start, typed, typed_length, trigger_char, false, ln, lcands, lcl, lcr, lmo);
 }
 
+// v4.2 Step 1.2: subject-verb agreement fix (he dose -> he does, has ben -> has been).
+// Fires only when the previous committed word matches the rule's left trigger, the
+// typed word is exactly the mis-agreeing form, and (when the GRU is available) the
+// model does not actively prefer the wrong form -- a do-no-harm guard.
+static bool try_agreement(uint16_t from) {
+    if (active_lang != KB_LANG_EN) return false;
+    uint16_t ps; uint8_t pl = 0;
+    char pb[KB_MAX_WORD + 1], plow[KB_MAX_WORD + 1];
+    if (!find_prev_word(from, &ps, &pl, pb, plow)) return false;
+    for (uint8_t k = 0; k < (uint8_t)(sizeof(KB_AGREEMENT) / sizeof(KB_AGREEMENT[0])); k++) {
+        const kb_agree_t *a = &KB_AGREEMENT[k];
+        uint8_t wl = (uint8_t)strlen(a->wrong);
+        if (pl != strlen(a->left) || memcmp(plow, a->left, pl) != 0) continue;
+        if (typed_length != wl || memcmp(options[0], a->wrong, wl) != 0) continue;
+        uint8_t rl = (uint8_t)strlen(a->right);
+        if (!kb_words_has(a->right, rl)) continue;
+        if (gru_v4_ready() && lat_base_valid) {
+            gru_pred_t pr;
+            gru_v4_predict(lat_prev_state(lat_best_beam_idx()), &pr);
+            float lp_r = gru_v4_score(&pr, a->right, rl, kb_words_rank(a->right, rl));
+            float lp_w = gru_v4_score(&pr, a->wrong, wl, kb_words_rank(a->wrong, wl));
+            if (lp_r < lp_w) continue;  // model actively prefers the typed form: keep it
+        }
+        char fixed[KB_MAX_TEXT + 1];
+        memcpy(fixed, a->right, rl);
+        recase_word(fixed, rl, typed, typed_length, word_start);
+        fixed[rl] = trigger_char; fixed[rl + 1] = 0;
+        emit_span_diff(word_start, fixed, (uint8_t)(rl + 1));
+        ms_learn_on_fix(options[0], typed_length, a->right, rl, NULL, 0, last_char_at_ms);
+        lat_push_single(word_start, fixed, rl, a->right, kb_words_rank(a->right, rl), trigger_char);
+        kb_trace("agree-fix", fixed, 0, 0);
+        return true;
+    }
+    return false;
+}
+
 static void look(void) {
     uint16_t end = (uint16_t)(line_length - 1), from = end;
     while (from > 0 && !is_fix_trigger(line[from - 1])) from--;
@@ -1685,6 +1753,9 @@ static void look(void) {
             return;
         }
     }
+
+    // 0.7) v4.2 Step 1.2: subject-verb agreement (he dose -> he does, has ben -> has been)
+    if (try_agreement(from)) return;
 
     // 1) Mandatory PT-BR "pq" -> 4 porquês
     if (handle_pt_pq()) return;

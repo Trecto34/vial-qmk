@@ -661,7 +661,14 @@ for i, s in enumerate(EN_CLEAN[:10]):
 # T4 HUMAN-LEVEL (~110): bursts, real-word swaps, deferred lattice, mangled PT
 # ============================================================================
 
-# Real-word swaps resolved by context (20)
+# Real-word swaps resolved by context.
+# v4.2 re-curation (per review):
+#   - removed "i form believe" (4-edit repair no generator proposes) and
+#     "eu mas voce sabe o que houve la" (ill-defined: expectation contradicts
+#     the PT auto-accent design).
+#   - PT cases keep auto-accenting in the expectation ("nao" -> "não") and
+#     "massa" (valid PT-BR slang) must NOT be rewritten to "bom" -- it now
+#     doubles as an e->é + do-no-harm-slang case.
 SWAPS = [
     ("the phase ends when you press enter", "the phrase ends when you press enter"),
     ("i tough so when he said that yesterday", "i thought so when he said that yesterday"),
@@ -669,18 +676,17 @@ SWAPS = [
     ("i dont want to go their today", "i don't want to go there today"),
     ("we went their house last night", "we went to their house last night"),
     ("then we should leave now than later", "then we should leave now rather than later"),
-    ("i form believe you told me the truth", "i can't believe you told me the truth"),
     ("lets meat at the station at nine", "lets meet at the station at nine"),
     ("he dose not know about the meeting", "he does not know about the meeting"),
     ("this is a grate opportunity for us", "this is a great opportunity for us"),
     ("i hace a question about the report", "i have a question about the report"),
     ("she has ben waiting for two hours", "she has been waiting for two hours"),
-    ("eu mas voce sabe o que houve la", "eu mas voce sabe o que houve la"),
-    ("nao fase sentido ficar aqui agora", "nao faz sentido ficar aqui agora"),
-    ("ele e muito massa esse teclado novo", "ele e muito bom esse teclado novo"),
+    ("nao fase sentido ficar aqui agora", "não faz sentido ficar aqui agora"),
+    ("ele e muito massa esse teclado novo", "ele é muito massa esse teclado novo"),
 ]
+SWAPS_LANG = ["en"] * 11 + ["pt", "pt"]
 for i, (t, e) in enumerate(SWAPS):
-    add(4, "en", t, e, f"swap-{i}")
+    add(4, SWAPS_LANG[i], t, e, f"swap-{i}")
 
 # Mangled multi-error PT (25): me uamig style
 MANGLED_PT = [
