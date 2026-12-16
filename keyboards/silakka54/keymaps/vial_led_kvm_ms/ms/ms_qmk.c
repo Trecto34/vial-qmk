@@ -1,4 +1,5 @@
 #include "ms_qmk.h"
+#include "hardware/watchdog.h"  // v4.2.1: hardware WDT self-heals any Core 0/1 hang
 
 #include <string.h>
 
@@ -36,6 +37,10 @@ extern const uint8_t ms_words_pt_data[], ms_bigrams_pt_data[], ms_bloom_pt_data[
 // ---------------------------------------------------------------------------
 static volatile bool core1_alive = false;
 static volatile bool core1_go = false;
+// v4.2.1: core-1 heartbeat + hardware watchdog. Core 0 pets the WDT only while
+// Core 1's heartbeat advances; if Core 1 wedges (hardfault, lockup), the keyboard
+// reboots within ~4 s instead of freezing with a stuck key until replug.
+static volatile uint32_t core1_hb = 0;
 static volatile bool core1_pause_req = false;
 static volatile bool core1_paused = false;
 
@@ -62,12 +67,24 @@ void __no_inline_not_in_flash_func(ms_core1_check_pause)(void) {
     }
 }
 
+// v4.2.1: bounded wait (max ~500 ms). If Core 1 is dead (hardfault/lockup) the old
+// infinite spin froze Core 0 forever on the next Flash write -- the last HID report
+// stayed stuck and the OS auto-repeated it (the "spam until replug" freeze).
 void rp2040_flash_lockout_enter(void) {
     if (!core1_alive) return;
     core1_pause_req = true;
     __dmb();
+    uint32_t t0 = timer_read32();
     while (!core1_paused) {
         __dmb();
+        if (timer_elapsed32(t0) > 500) {
+            // Core 1 never acknowledged: it is almost certainly dead (a dead core
+            // cannot execute XIP, so proceeding is safe) or stuck > 500 ms (the
+            // hardware watchdog will sort out the fallout). Never block forever.
+            core1_pause_req = false;
+            __dmb();
+            return;
+        }
     }
 }
 
@@ -391,6 +408,7 @@ void ms_core1_entry(void) {
     uint32_t active_fix_seq = 0;
 
     for (;;) {
+        core1_hb++;
         ms_core1_check_pause();
         if (!ok) continue;
 
@@ -754,6 +772,10 @@ void ms_qmk_init(void) {
     __dmb();
     core1_go = true;
     __dmb();
+    // v4.2.1: 4 s hardware watchdog. Any Core 0 hang (transport, USB, Flash lockout)
+    // or a wedged Core 1 (heartbeat stalls -> Core 0 stops petting) reboots the
+    // keyboard cleanly in <= 4 s instead of freezing until the cable is pulled.
+    watchdog_enable(4000, false);
 }
 
 bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
@@ -1126,6 +1148,13 @@ static void ms_ring_flush(void) {
 
 void ms_qmk_work(void) {
     if (!is_keyboard_master() || !core1_go) return;
+
+    // v4.2.1: pet the hardware watchdog only while Core 1's heartbeat advances.
+    static uint32_t wdt_last_hb = 0;
+    if (core1_hb != wdt_last_hb) {
+        wdt_last_hb = core1_hb;
+        watchdog_update();
+    }
 
     tx_work();
 
