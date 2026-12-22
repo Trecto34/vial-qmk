@@ -23,8 +23,8 @@ pub struct Layout {
     pub name: String,
     pub keys: Vec<Vec<Vec<u16>>>,
     pub order: Vec<Pos>,
-    #[allow(dead_code)] // only the panel uses it
     pub ctrl: HashMap<u16, u16>, // letter that the keyboard sends with Ctrl -> key that was pressed
+    combos: Vec<[u16; 5]>, // up to four keys pressed together, and what they send
     base: HashMap<char, Stroke>,
     sym: HashMap<char, Stroke>,
 }
@@ -153,6 +153,7 @@ impl Layout {
         struct Raw {
             layout_raw: Vec<Vec<Vec<u16>>>,
             key_override_raw: Vec<Override>,
+            combo_raw: Vec<[u16; 5]>,
         }
         let raw: Raw = serde_json::from_str(&text).map_err(|e| format!("the layout file {path} is damaged: {e}"))?;
         let ctrl = raw.key_override_raw.iter().filter(|k| k.trigger != 0).map(|k| (k.replacement, k.trigger)).collect();
@@ -189,11 +190,18 @@ impl Layout {
                 sym.entry(c).or_insert(Stroke { p, layer: LAYER_SYM, shift: false });
             }
         }
-        Ok(Layout { name: name.into(), keys, order, ctrl, base, sym })
+        Ok(Layout { name: name.into(), keys, order, ctrl, combos: raw.combo_raw, base, sym })
     }
 
     pub fn at(&self, layer: usize, code: u16) -> Option<Pos> {
         self.order.iter().copied().find(|p| self.keys[layer][p.0][p.1] == code)
+    }
+
+    /// The two base keys that send `code` when they are pressed together.
+    #[allow(dead_code)] // only the trainer uses it
+    pub fn combo(&self, code: u16) -> Option<[Pos; 2]> {
+        let c = self.combos.iter().find(|c| c[4] == code && c[2] == 0)?;
+        Some([self.at(0, c[0])?, self.at(0, c[1])?])
     }
 
     pub fn label(&self, layer: usize, p: Pos) -> String {

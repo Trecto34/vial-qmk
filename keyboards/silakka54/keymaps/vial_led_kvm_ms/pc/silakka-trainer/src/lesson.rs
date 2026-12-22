@@ -15,6 +15,7 @@ pub struct KeyDef {
 pub enum Want {
     Char(char, Vec<Stroke>),
     Key(usize), // index in the key list of the course
+    Pair(&'static str), // a word ending that two keys type together
 }
 
 pub struct Tok {
@@ -30,18 +31,29 @@ const SNIPPETS: [&str; 20] = [
     "{ \"key\": \"value\" }", "for f in *.txt; do", "s/^foo$/bar/", "let y = x > 3 && z < 7;",
 ];
 
-pub fn courses() -> Vec<Course> {
+/// Word endings that the firmware types for two keys (MS_CAO and MS_COES in keymap.c).
+const ENDINGS: [(&str, u16); 2] = [("ção", 0x7E09), ("ções", 0x7E0A)];
+const KC_ACUTE: u16 = 0x2F;
+/// The firmware types an ending in about 40 ms. Fingers need much more time.
+const BURST: f64 = 0.15;
+
+pub fn courses(l: &Layout) -> Vec<Course> {
     let chars = |s: &str| s.chars().map(String::from).collect();
     let shows = |v: Vec<KeyDef>| v.into_iter().map(|k| k.show).collect();
-    vec![
+    let mut v = vec![
         Course { id: LETTERS, items: chars("abcdefghijklmnopqrstuvwxyz"), start: 6, ease: 1.0 },
         Course { id: "accents", items: chars("~´ç^A`"), start: 2, ease: 1.4 },
+        Course { id: "pairs", items: ["ção", "´", "A", "ções", "Ctrl"].map(String::from).to_vec(), start: 2, ease: 1.6 },
         Course { id: "symbols", items: chars("-/_:\"~=&|;()@*{}[]><#$+?!'%\\^"), start: 4, ease: 1.6 },
         Course { id: "numbers", items: chars("1234567890"), start: 4, ease: 1.3 },
         Course { id: "nav", items: shows(nav_keys()), start: 4, ease: 1.5 },
         Course { id: "numpad", items: shows(pad_keys()), start: 4, ease: 1.3 },
         Course { id: "mix", items: vec!["mix".into()], start: 1, ease: 1.3 },
-    ]
+    ];
+    if [KC_ACUTE, ENDINGS[0].1, ENDINGS[1].1].iter().any(|k| l.combo(*k).is_none()) {
+        v.retain(|c| c.id != "pairs"); // Colemak has no key pairs
+    }
+    v
 }
 
 pub fn nav_keys() -> Vec<KeyDef> {
@@ -69,8 +81,14 @@ pub fn pad_keys() -> Vec<KeyDef> {
         .into_iter().map(|(s, code, hid)| KeyDef { show: s.into(), code, hid, ctrl: false, shift: false }).collect()
 }
 
+fn ctrl_keys() -> Vec<KeyDef> {
+    use KeyCode::*;
+    [("Ctrl+C", KeyC, 0x06), ("Ctrl+V", KeyV, 0x19), ("Ctrl+X", KeyX, 0x1B), ("Ctrl+Z", KeyZ, 0x1D)]
+        .into_iter().map(|(s, code, hid)| KeyDef { show: s.into(), code, hid, ctrl: true, shift: false }).collect()
+}
+
 pub fn keys_of(id: &str) -> Vec<KeyDef> {
-    match id { "nav" => nav_keys(), "numpad" => pad_keys(), _ => vec![] }
+    match id { "pairs" => ctrl_keys(), "nav" => nav_keys(), "numpad" => pad_keys(), _ => vec![] }
 }
 
 /// Letters that the little fingers type.
@@ -84,11 +102,27 @@ fn item_of(id: &str, c: char) -> Option<String> {
             let low = c.to_lowercase().next().unwrap_or(c);
             if low == 'ç' { Some("ç".into()) } else if let Some(a) = split_accent(low) { Some(a.0.into()) } else { (low != c).then(|| "A".into()) }
         }
+        "pairs" => if c.is_uppercase() { Some("A".into()) } else { split_accent(c).filter(|a| a.0 == '´').map(|_| "´".into()) },
         "mix" => (c != ' ').then(|| "mix".into()),
         "symbols" => (!c.is_alphanumeric() && !" .,".contains(c)).then(|| c.into()),
         "numbers" => c.is_ascii_digit().then(|| c.into()),
         _ => c.is_ascii_lowercase().then(|| c.into()),
     }
+}
+
+/// The items of the pairs course in one word, or None if the word has other accents.
+fn pair_items(w: &str) -> Option<Vec<String>> {
+    let (mut rest, mut v) = (w.to_string(), vec![]);
+    for (e, _) in ENDINGS {
+        if rest.contains(e) {
+            rest = rest.replace(e, "");
+            v.push(e.to_string());
+        }
+    }
+    for c in rest.chars().filter(|c| !c.is_ascii()) {
+        v.push(item_of("pairs", c)?);
+    }
+    Some(v)
 }
 
 fn capital(w: &str) -> String {
@@ -120,6 +154,24 @@ fn text(b: &mut Brain, id: &str, focus: &str, limit: Option<&BTreeSet<char>>) ->
                 let w = if out.len() % 4 == 1 && !again.is_empty() { again.remove(0) }
                     else if hot.is_empty() { pool[b.rng.below(pool.len())].clone() } else { hot[b.rng.below(hot.len())].clone() };
                 out.push(if open.contains(&'A') && (it == "A" || b.rng.f() < 0.25) { capital(&w) } else { w });
+            }
+        }
+        "pairs" => {
+            let all: Vec<(String, Vec<String>)> = b.words.iter().filter(|w| w.pt && w.w.chars().count() > 2)
+                .filter_map(|w| Some((w.w.clone(), pair_items(&w.w)?)))
+                .filter(|(_, h)| h.iter().all(|x| b.st.courses[id].open.contains(x))).collect();
+            while !full(&out, 110) {
+                let it = b.pick(id, focus);
+                if it == "Ctrl" {
+                    let k = ctrl_keys();
+                    out.push(k[b.rng.below(k.len())].show.clone());
+                    continue;
+                }
+                let hot: Vec<&String> = all.iter().filter(|(w, h)| if it == "A" { w.as_bytes()[0].is_ascii() && w.len() < 9 } else { h.contains(&it) }).map(|x| &x.0).collect();
+                let near: Vec<&String> = hot.iter().filter(|w| fits(w)).copied().collect();
+                let pool = if near.len() < 10 { hot } else { near };
+                let w = pool[b.rng.below(pool.len())];
+                out.push(if it == "A" { capital(w) } else { w.clone() });
             }
         }
         "symbols" => {
@@ -182,6 +234,7 @@ pub struct Lesson {
     pub time: f64,         // active seconds
     strokes: usize,
     after: Vec<char>, // what the user typed since the error on the current key
+    burst: (usize, f64), // characters of a word ending so far, and the time of the first one
     untimed: bool,    // the next presses were typed already: they have no time of their own
     word: String,
     word_bad: bool,
@@ -189,6 +242,8 @@ pub struct Lesson {
 
 pub struct Hint {
     pub go: Option<Pos>,
+    pub also: Option<Pos>, // press it together with `go`
+    pub tap: bool,         // tap the `hold` keys: they are one-shot keys
     pub hold: Vec<(Pos, String)>,
     pub layer: usize,
 }
@@ -197,7 +252,7 @@ impl Lesson {
     pub fn new(b: &mut Brain, l: &Layout, id: &'static str, guided: bool) -> Lesson {
         let (focus, keys) = (b.focus(id), keys_of(id));
         let mut toks = vec![];
-        if !keys.is_empty() {
+        if !keys.is_empty() && id != "pairs" {
             for _ in 0..30 {
                 let mut it = b.pick(id, &focus);
                 if toks.last().is_some_and(|t: &Tok| t.show == it) {
@@ -210,13 +265,27 @@ impl Lesson {
             let letters: BTreeSet<char> = b.st.courses[LETTERS].open.iter().flat_map(|s| s.chars()).collect();
             let t = text(b, id, &focus, guided.then_some(&letters));
             let sym = id == "symbols" || id == "mix";
-            for c in t.chars() {
+            let mut rest = t.as_str();
+            while let Some(c) = rest.chars().next() {
+                if id == "pairs" {
+                    if let Some((e, _)) = ENDINGS.iter().find(|e| rest.starts_with(e.0)) {
+                        toks.push(Tok { show: (*e).into(), item: Some((*e).into()), want: Want::Pair(e) });
+                        rest = &rest[e.len()..];
+                        continue;
+                    }
+                    if let Some(k) = keys.iter().position(|k| rest.starts_with(&k.show)) {
+                        toks.push(Tok { show: keys[k].show.clone(), item: Some("Ctrl".into()), want: Want::Key(k) });
+                        rest = &rest[keys[k].show.len()..];
+                        continue;
+                    }
+                }
+                rest = &rest[c.len_utf8()..];
                 if let Some(s) = l.strokes(c, sym) {
                     toks.push(Tok { show: c.into(), item: item_of(id, c), want: Want::Char(c, s) });
                 }
             }
         }
-        Lesson { id, focus, toks, keys, i: 0, dead: false, miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, after: vec![], untimed: false, word: String::new(), word_bad: false }
+        Lesson { id, focus, toks, keys, i: 0, dead: false, miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, after: vec![], burst: (0, 0.0), untimed: false, word: String::new(), word_bad: false }
     }
 
     pub fn layer(&self) -> usize {
@@ -243,7 +312,7 @@ impl Lesson {
         }
         if let Some(g) = gap {
             self.time += g.min(6.0);
-            self.strokes += n;
+            self.strokes += if let Want::Pair(e) = t.want { e.chars().count() } else { n };
         }
         self.word_bad |= self.miss;
         if let Some(c) = ch.filter(|c| *c != ' ') {
@@ -261,14 +330,41 @@ impl Lesson {
         self.i += 1;
         self.miss = false;
         self.dead = false;
+        self.burst.0 = 0;
         self.after.clear();
     }
 
-    /// One typed character. An error stops the lesson at that key, but when the next keys show that
+    /// One character of a word ending. Returns true if the user typed the ending key by key.
+    fn ending(&mut self, b: &mut Brain, e: &str, got: char, now: f64) -> bool {
+        if e.chars().nth(self.burst.0) != Some(got) {
+            self.burst.0 = 0;
+            self.wrong(b, Some(got));
+            return false;
+        }
+        if self.burst.0 == 0 {
+            self.burst.1 = now;
+        }
+        self.burst.0 += 1;
+        if self.burst.0 < e.chars().count() {
+            return false;
+        }
+        self.burst.0 = 0;
+        if now - self.burst.1 <= BURST {
+            self.right(b, now);
+            return false;
+        }
+        self.wrong(b, None);
+        true
+    }
+
+    /// One typed character. Returns true if the user typed a word ending without its key pair. An error stops the lesson at that key, but when the next keys show that
     /// the user typed on, the lesson follows: one slip must not become many errors.
-    pub fn typed(&mut self, b: &mut Brain, got: char, now: f64) {
+    pub fn typed(&mut self, b: &mut Brain, got: char, now: f64) -> bool {
+        if let Some(Tok { want: Want::Pair(e), .. }) = self.toks.get(self.i) {
+            return self.ending(b, e, got, now);
+        }
         let ch = |i: usize| self.toks.get(i).and_then(|t| if let Want::Char(c, _) = t.want { Some(c) } else { None });
-        let Some(want) = ch(self.i) else { return };
+        let Some(want) = ch(self.i) else { return false };
         if self.miss {
             self.after.push(got);
             let next = |n: usize| (1..=n).map(|k| ch(self.i + k)).collect::<Option<Vec<char>>>();
@@ -280,7 +376,7 @@ impl Lesson {
                     self.right(b, now);
                 }
                 self.untimed = false;
-                return;
+                return false;
             }
         }
         if got == want {
@@ -291,6 +387,7 @@ impl Lesson {
             }
             self.wrong(b, Some(got));
         }
+        false
     }
 
     pub fn wrong(&mut self, b: &mut Brain, got: Option<char>) {
@@ -320,7 +417,15 @@ impl Lesson {
 
     /// What to press now.
     pub fn hint(&self, l: &Layout) -> Option<Hint> {
+        let two = |code: u16| l.combo(code).map(|[a, b]| Hint { go: Some(a), also: Some(b), tap: false, hold: vec![], layer: 0 });
         Some(match &self.toks.get(self.i)?.want {
+            Want::Pair(e) => two(ENDINGS.iter().find(|x| x.0 == *e)?.1)?,
+            Want::Char(c, _) if self.id == "pairs" && !self.dead && item_of("pairs", *c).is_some_and(|i| i == "´") => two(KC_ACUTE)?,
+            Want::Key(k) if self.id == "pairs" => {
+                let hid = self.keys[*k].hid;
+                let hold = l.at(0, 0xE0).map(|p| (p, "Ctrl".to_string())).into_iter().collect();
+                Hint { go: l.at(0, *l.ctrl.get(&hid).unwrap_or(&hid)), also: None, tap: true, hold, layer: 0 }
+            }
             Want::Key(k) => {
                 let (k, layer) = (&self.keys[*k], self.layer());
                 let mut hold = vec![];
@@ -334,7 +439,7 @@ impl Lesson {
                     }
                 }
                 let go = l.at(layer, k.hid).or_else(|| if k.hid == 0x62 { l.at(LAYER_PAD, 0x5702) } else { None });
-                Hint { go, hold, layer }
+                Hint { go, also: None, tap: false, hold, layer }
             }
             Want::Char(_, s) => {
                 let s = s[(self.dead && s.len() > 1) as usize];
@@ -345,7 +450,7 @@ impl Lesson {
                 if s.shift {
                     hold.extend(l.shift().map(|p| (p, "Shift".to_string())));
                 }
-                Hint { go: Some(s.p), hold, layer: s.layer }
+                Hint { go: Some(s.p), also: None, tap: self.id == "pairs", hold, layer: s.layer }
             }
         })
     }
@@ -361,8 +466,8 @@ mod tests {
     fn every_course_can_be_finished() {
         for name in ["enthium", "colemak"] {
             let l = Layout::named(name).unwrap();
-            let mut b = Brain::new(State::default(), courses(), hard_letters(&l), 42, 1e9);
-            for c in courses() {
+            let mut b = Brain::new(State::default(), courses(&l), hard_letters(&l), 42, 1e9);
+            for c in courses(&l) {
                 let mut n = 0;
                 loop {
                     let mut le = Lesson::new(&mut b, &l, c.id, n % 2 == 0);
@@ -392,7 +497,7 @@ mod tests {
                 println!("{name} {}: all open after {n} lessons", c.id);
             }
             let seen: BTreeSet<&str> = (0..40).map(|_| b.guide()).collect();
-            assert!(seen.len() == 6, "guided mode must use all six courses: {seen:?}");
+            assert!(seen.len() == courses(&l).len() - 1, "guided mode must use all courses but the numpad: {seen:?}");
         }
     }
 }

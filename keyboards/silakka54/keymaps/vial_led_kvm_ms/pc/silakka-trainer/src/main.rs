@@ -19,8 +19,8 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
-const TABS: [(&str, &str); 10] = [
-    ("guided", "Guided"), ("letters", "Letters"), ("accents", "Accents"), ("symbols", "Symbols"), ("numbers", "Numbers"),
+const TABS: [(&str, &str); 11] = [
+    ("guided", "Guided"), ("letters", "Letters"), ("accents", "Accents"), ("pairs", "Key pairs"), ("symbols", "Symbols"), ("numbers", "Numbers"),
     ("nav", "Fn layer"), ("numpad", "Numpad"), ("mouse", "Mouse"), ("mix", "Everything"), ("keys", "Shortcuts"),
 ];
 const HESITATE: f64 = 1.5; // seconds without a press before the hint for a known key appears
@@ -46,6 +46,7 @@ struct App {
     hits: Vec<([f32; 4], Act)>,
     pointer: (f32, f32),
     mods: ModifiersState,
+    mod_at: Instant, // when Shift or Ctrl went down
     t0: Instant,
     shown: Instant, // when the current key was shown
     drawn: Instant, // when the window was last drawn
@@ -71,11 +72,11 @@ impl App {
         };
         let tab = TABS.iter().position(|t| t.0 == st.last).unwrap_or(0);
         let hard = lesson::hard_letters(&layout);
-        let b = Brain::new(st, lesson::courses(), hard, (unix() * 1000.0) as u64, unix());
+        let b = Brain::new(st, lesson::courses(&layout), hard, (unix() * 1000.0) as u64, unix());
         let mut a = App {
             layout, b, file, fonts: Rc::new(Fonts::new()), tab, lesson: None, note: String::new(), active: 0.0, next_break: BREAK, reset_armed: false,
             mouse: Mouse { dots: 0, at: (0.5, 0.5), t0: None, done: None }, hits: vec![], pointer: (0.0, 0.0),
-            mods: ModifiersState::empty(), t0: Instant::now(), shown: Instant::now(), drawn: Instant::now(), win: None,
+            mods: ModifiersState::empty(), mod_at: Instant::now(), t0: Instant::now(), shown: Instant::now(), drawn: Instant::now(), win: None,
         };
         a.start();
         a.note = note;
@@ -102,7 +103,7 @@ impl App {
         let id = match TABS[self.tab].0 {
             "guided" => Some(self.b.guide()),
             "mouse" | "keys" => None,
-            id => Some(id),
+            id => self.b.courses.iter().any(|c| c.id == id).then_some(id),
         };
         let guided = self.tab == 0;
         self.lesson = id.map(|id| Lesson::new(&mut self.b, &self.layout, id, guided));
@@ -202,8 +203,9 @@ impl App {
         let now = self.t0.elapsed().as_secs_f64();
         let Some(l) = self.lesson.as_mut() else { return };
         let before = l.i;
-        l.typed(&mut self.b, c, now);
-        if l.i > before {
+        if l.typed(&mut self.b, c, now) {
+            self.note = "You typed the keys one by one. Press the two red keys together.".into();
+        } else if l.i > before {
             self.note.clear();
             self.after_press();
         }
@@ -234,6 +236,12 @@ impl App {
         }
         let Some(l) = self.lesson.as_mut() else { return };
         let Some(t) = l.toks.get(l.i) else { return };
+        // A one-shot Shift or Ctrl comes together with the next key. An older one is a held key.
+        let held = l.id == "pairs" && (ctrl || shift) && self.mod_at.elapsed() > Duration::from_millis(100);
+        if held && matches!(t.item.as_deref(), Some("A" | "Ctrl")) && !matches!(e.logical_key, Key::Named(_)) {
+            self.note = "Do not hold it. Tap it, release it, then press the key.".into();
+            return self.wrong();
+        }
         if let Want::Key(k) = t.want {
             use KeyCode::*;
             if matches!(code, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight | NumLock) {
@@ -331,6 +339,8 @@ impl App {
             "guided" => format!("The teacher picks each lesson: first letters, then layers and symbols too. Turn the keyboard autocorrect off first: {} (both halves show a dim red light). Look at this screen, not at your hands.", self.auto_key()),
             "letters" => format!("A new letter opens when the open letters are fast, safe and correct. Turn the keyboard autocorrect off first: {}.", self.auto_key()),
             "accents" => "Portuguese accents. Press the accent key first, then the vowel: ~ then a gives ã. Shift + ~ gives ^, and Shift + ´ gives `. The Shift item is for capital letters.".into(),
+            "pairs" if self.lesson.is_none() => "The Colemak layout has no key pairs. Change to Enthium to use them.".into(),
+            "pairs" => "Press the two red keys together for ção, ções and ´. Tap Shift or Ctrl, release it, then press the key. The PC cannot see which key you used for ´, so check that yourself.".into(),
             "symbols" => format!("Hold {} with your right thumb, then press the yellow symbol. For ~ and ^, release the thumb and press Space after them.", self.key_name(self.layout.hold(4))),
             "numbers" => "The number row. Reach up with the finger of the same column, then come back to the home row.".into(),
             "nav" => format!("Hold {f} with your thumb. The arrows are then under your right home row, and Ctrl, Shift, Alt and Super are under your left home row."),
@@ -414,15 +424,19 @@ impl App {
         if let Some(h) = &hint {
             let mut x = 0.0;
             for (p, name) in &h.hold {
-                x += c.text(x, y + 18.0, "Hold", 17.0, false, TEXT) + 8.0;
+                x += c.text(x, y + 18.0, if h.tap { "Tap" } else { "Hold" }, 17.0, false, TEXT) + 8.0;
                 x = cap(c, x, y, name);
                 x += c.text(x, y + 19.0, &finger(*p), 14.0, false, DIM) + 12.0;
             }
             if let Some(go) = h.go {
-                x += c.text(x, y + 18.0, if h.hold.is_empty() { "Press" } else { "and press" }, 17.0, false, TEXT) + 8.0;
+                x += c.text(x, y + 18.0, if h.hold.is_empty() { "Press" } else if h.tap { "then press" } else { "and press" }, 17.0, false, TEXT) + 8.0;
                 x = cap(c, x, y, &self.layout.label(h.layer, go));
+                if let Some(b) = h.also {
+                    x += c.text(x, y + 18.0, "and", 17.0, false, TEXT) + 8.0;
+                    x = cap(c, x, y, &self.layout.label(0, b));
+                }
                 let base = self.layout.label(0, go);
-                let place = if h.layer > 0 && !base.is_empty() { format!("the {base} key, {}", finger(go)) } else { finger(go) };
+                let place = if h.also.is_some() { "together".into() } else if h.layer > 0 && !base.is_empty() { format!("the {base} key, {}", finger(go)) } else { finger(go) };
                 c.text(x, y + 19.0, &place, 14.0, false, DIM);
             }
         } else if self.note.is_empty() && self.b.st.hints == "late" {
@@ -461,7 +475,7 @@ impl App {
     }
 
     fn draw_text(&self, c: &mut Canvas, l: &Lesson, y: f32, width: f32) -> f32 {
-        let keys = !l.keys.is_empty();
+        let keys = l.layer() > 0; // key caps, not text
         let (size, lh) = if keys { (18.0, 42.0) } else { (25.0, 42.0) };
         let widths: Vec<f32> = l.toks.iter().map(|t| c.width(&t.show, size, keys) + if keys { 28.0 } else { 1.2 }).collect();
         // Break lines only between words.
@@ -509,7 +523,7 @@ impl App {
         for &(r, col) in &self.layout.order {
             let x = if r < 5 { col as f32 * (kw + gap) } else { width - kw - col as f32 * (kw + gap) };
             let ky = y + (r % 5) as f32 * (kh + gap);
-            let go = h.is_some_and(|h| h.go == Some((r, col)));
+            let go = h.is_some_and(|h| h.go == Some((r, col)) || h.also == Some((r, col)));
             let hold = h.is_some_and(|h| h.hold.iter().any(|x| x.0 == (r, col)));
             let base = self.layout.label(0, (r, col));
             let main = if layer > 0 { self.layout.label(layer, (r, col)) } else { base.clone() };
@@ -658,6 +672,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => return self.redraw(),
             WindowEvent::ModifiersChanged(m) => {
+                let on = |m: ModifiersState| m.shift_key() || m.control_key();
+                if on(m.state()) && !on(self.mods) {
+                    self.mod_at = Instant::now();
+                }
                 self.mods = m.state();
                 return;
             }
@@ -750,6 +768,10 @@ mod tests {
             let mut a = app(name, &format!("hint-{name}"));
             for i in (0..TABS.len()).filter(|i| !["mouse", "keys"].contains(&TABS[*i].0)) {
                 a.open_tab(i);
+                if a.lesson.is_none() {
+                    assert!(name == "colemak" && TABS[i].0 == "pairs");
+                    continue;
+                }
                 for _ in 0..3 {
                     let n = a.lesson.as_ref().unwrap().toks.len();
                     for k in 0..n {
@@ -781,6 +803,21 @@ mod tests {
         std::fs::write(&a.file, "{broken").unwrap();
         let b = app("enthium", "save");
         assert!(b.note.contains("damaged") && a.file.with_extension("damaged.json").exists());
+        let _ = std::fs::remove_dir_all(a.file.parent().unwrap());
+    }
+
+    /// An ending counts only when its characters come as fast as the firmware sends them.
+    #[test]
+    fn an_ending_needs_its_key_pair() {
+        let mut a = app("enthium", "pairs");
+        a.open_tab(TABS.iter().position(|t| t.0 == "pairs").unwrap());
+        let l = a.lesson.as_mut().unwrap();
+        l.toks = ["ção", "ções"].map(|e| lesson::Tok { show: e.into(), item: Some(e.into()), want: Want::Pair(e) }).into();
+        let play = |l: &mut Lesson, b: &mut Brain, t: &str, gap: f64| t.chars().enumerate().fold(false, |_, (i, c)| l.typed(b, c, 10.0 + i as f64 * gap));
+        assert!(play(l, &mut a.b, "ção", 0.12) && l.i == 0 && l.miss);
+        assert!(!play(l, &mut a.b, "ções", 0.01) && l.i == 0);
+        assert!(!play(l, &mut a.b, "ção", 0.01) && l.i == 1);
+        assert!(!play(l, &mut a.b, "ções", 0.02) && l.done() && l.bad.len() == 1);
         let _ = std::fs::remove_dir_all(a.file.parent().unwrap());
     }
 

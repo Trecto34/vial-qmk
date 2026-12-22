@@ -351,8 +351,9 @@ impl Brain {
             return "mix";
         }
         let mut best = (f64::MAX, LETTERS);
-        for id in ["accents", "symbols", "nav", "numbers"] {
-            if id == "accents" && self.st.lang == "en" {
+        for id in ["accents", "pairs", "symbols", "nav", "numbers"] {
+            let words_pt = id == "accents" || id == "pairs";
+            if (words_pt && self.st.lang == "en") || !self.courses.iter().any(|c| c.id == id) {
                 continue;
             }
             let (p, c) = (&self.st.courses[id], self.course(id));
