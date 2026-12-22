@@ -1,0 +1,10 @@
+# Silakka54 key map panel, toggled with SUPER+K (SUPER+ALT+K on Enthium) in binds.lua.
+[Unit]
+Description=Silakka54 key map and WPM panel (Hyprland)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/silakka-panel
+Restart=on-failure
+RestartSec=3

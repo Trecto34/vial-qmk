@@ -1,0 +1,259 @@
+//! The active Silakka54 layout, read from the Vial files, and how to type each character on it.
+use std::collections::HashMap;
+
+pub type Pos = (usize, usize); // (row, column) of the keyboard matrix; rows 5-9 are the right half
+
+const FW: &str = "Projects/silakka54-firmware/";
+pub const LAYER_FN: usize = 1;
+pub const LAYER_PAD: usize = 2;
+pub const LAYER_SYM: usize = 4;
+const KC_FN: u16 = 0x5221;
+const KC_SYM: u16 = 0x442A;
+pub const KC_NUM_TOGGLE: u16 = 0x5262;
+pub const KC_MOUSE_TOGGLE: u16 = 0x5263;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    pub p: Pos,
+    pub layer: usize,
+    pub shift: bool,
+}
+
+pub struct Layout {
+    pub name: String,
+    pub keys: Vec<Vec<Vec<u16>>>,
+    pub order: Vec<Pos>,
+    #[allow(dead_code)] // only the panel uses it
+    pub ctrl: HashMap<u16, u16>, // letter that the keyboard sends with Ctrl -> key that was pressed
+    base: HashMap<char, Stroke>,
+    sym: HashMap<char, Stroke>,
+}
+
+/// Characters of a key code on the br (ABNT2) host layout: (plain, shifted).
+fn pair(code: u16) -> Option<(char, char)> {
+    const DIGITS: [(char, char); 10] =
+        [('1', '!'), ('2', '@'), ('3', '#'), ('4', '$'), ('5', '%'), ('6', '¨'), ('7', '&'), ('8', '*'), ('9', '('), ('0', ')')];
+    Some(match code {
+        0x1E..=0x27 => DIGITS[code as usize - 0x1E],
+        0x2D => ('-', '_'),
+        0x2E => ('=', '+'),
+        0x2F => ('´', '`'),
+        0x30 => ('[', '{'),
+        0x31 => (']', '}'),
+        0x33 => ('ç', 'Ç'),
+        0x34 => ('~', '^'),
+        0x35 => ('\'', '"'),
+        0x36 => (',', '<'),
+        0x37 => ('.', '>'),
+        0x38 => (';', ':'),
+        0x64 => ('\\', '|'),
+        0x87 => ('/', '?'),
+        _ => return None,
+    })
+}
+
+pub fn label(kc: u16) -> String {
+    let s = match kc {
+        0x04..=0x1D => return ((b'A' + (kc - 4) as u8) as char).to_string(),
+        0x3A..=0x45 => return format!("F{}", kc - 0x39),
+        0x59..=0x62 => return ((kc - 0x58) % 10).to_string(),
+        0x28 | 0x58 => "Enter",
+        0x29 | 0x571F => "Esc",
+        0x2A | 0x442A => "Bksp",
+        0x2B => "Tab",
+        0x2C => "Space",
+        0x46 => "Print",
+        0x47 => "ScrLk",
+        0x4A => "Home",
+        0x4B => "PgUp",
+        0x4C => "Del",
+        0x4D => "End",
+        0x4E => "PgDn",
+        0x4F => "→",
+        0x50 => "←",
+        0x51 => "↓",
+        0x52 => "↑",
+        0x53 => "NumLk",
+        0x54 => "/",
+        0x55 => "*",
+        0x56 => "-",
+        0x57 => "+",
+        0x63 => ".",
+        0x65 | 0x5701 => "Menu",
+        0x67 => "=",
+        0x85 => ",",
+        0xA8 => "Mute",
+        0xA9 => "Vol+",
+        0xAA => "Vol-",
+        0xAB => "Next",
+        0xAC => "Prev",
+        0xAD => "Stop",
+        0xAE => "Play",
+        0xB2 => "Calc",
+        0xB6 => "Back",
+        0xB7 => "Fwd",
+        0xCD => "Ptr↑",
+        0xCE => "Ptr↓",
+        0xCF => "Ptr←",
+        0xD0 => "Ptr→",
+        0xD1 => "Click",
+        0xD2 => "Right",
+        0xD3 => "Mid",
+        0xD9 => "Whl↑",
+        0xDA => "Whl↓",
+        0xDD => "Slow",
+        0xDE => "Med",
+        0xDF => "Fast",
+        0xE0 => "Ctrl",
+        0xE1 => "Shift",
+        0xE2 | 0x571E => "Alt",
+        0xE3 => "Super",
+        0x7C73 => "CapsW",
+        0x011D => "Undo",
+        0x5221 | 0x5227 => "Fn",
+        0x5223 | 0x5263 => "Mouse",
+        0x5262 => "Num",
+        0x5702 => "0",
+        _ => {
+            let c = if kc < 0x100 { pair(kc).map(|p| p.0) } else if kc >> 8 == 2 { pair(kc & 0xFF).map(|p| p.1) } else { None };
+            return c.map(String::from).unwrap_or_default();
+        }
+    };
+    s.into()
+}
+
+/// 'ã' -> ('~', 'a'). ç has its own key.
+pub fn split_accent(c: char) -> Option<(char, char)> {
+    const T: [(char, &str, &str); 4] = [('´', "áéíóú", "aeiou"), ('`', "àèìòù", "aeiou"), ('~', "ãõñ", "aon"), ('^', "âêîôû", "aeiou")];
+    T.iter().find_map(|(a, from, to)| from.chars().zip(to.chars()).find(|x| x.0 == c).map(|x| (*a, x.1)))
+}
+
+impl Layout {
+    /// Name of the active layout: `silakka-layout` writes it for Hyprland.
+    pub fn active() -> &'static str {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let vars = std::fs::read_to_string(format!("{home}/.config/hypr/config/variables.lua")).unwrap_or_default();
+        let enthium = vars.lines().any(|l| {
+            let l: String = l.split_whitespace().collect();
+            l.starts_with("KEYBOARD=\"enthium\"")
+        });
+        if enthium { "enthium" } else { "colemak" }
+    }
+
+    pub fn named(name: &str) -> Result<Layout, String> {
+        let file = if name == "enthium" { "vial-raw-enthium-pt.json" } else { "vial-raw-colemak-2026-12-22.json" };
+        let path = format!("{}/{FW}{file}", std::env::var("HOME").unwrap_or_default());
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the layout {path}: {e}"))?;
+        #[derive(serde::Deserialize)]
+        struct Override {
+            trigger: u16,
+            replacement: u16,
+        }
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            layout_raw: Vec<Vec<Vec<u16>>>,
+            key_override_raw: Vec<Override>,
+        }
+        let raw: Raw = serde_json::from_str(&text).map_err(|e| format!("the layout file {path} is damaged: {e}"))?;
+        let ctrl = raw.key_override_raw.iter().filter(|k| k.trigger != 0).map(|k| (k.replacement, k.trigger)).collect();
+        let keys = raw.layout_raw;
+        if keys.len() < 5 || keys.iter().any(|l| l.len() < 10 || l.iter().any(|r| r.len() < 6)) {
+            return Err(format!("the layout file {path} has the wrong size"));
+        }
+        let mut order = vec![];
+        for r in 0..4 {
+            for c in 0..6 {
+                order.extend([(r, c), (r + 5, c)]);
+            }
+        }
+        for c in 3..6 {
+            order.extend([(4, c), (9, c)]);
+        }
+        let (mut base, mut sym) = (HashMap::new(), HashMap::new());
+        for &p in &order {
+            let kc = keys[0][p.0][p.1];
+            if (4..=0x1D).contains(&kc) {
+                base.entry((b'a' + (kc - 4) as u8) as char).or_insert(Stroke { p, layer: 0, shift: false });
+            } else if let Some((a, b)) = pair(kc) {
+                base.entry(a).or_insert(Stroke { p, layer: 0, shift: false });
+                base.entry(b).or_insert(Stroke { p, layer: 0, shift: true });
+            } else if kc == 0x2C {
+                base.insert(' ', Stroke { p, layer: 0, shift: false });
+            }
+            let kc = keys[LAYER_SYM][p.0][p.1];
+            let c = if kc < 0x100 { pair(kc).map(|x| x.0) } else if kc >> 8 == 2 { pair(kc & 0xFF).map(|x| x.1) } else { None };
+            if let Some(c) = c {
+                sym.entry(c).or_insert(Stroke { p, layer: LAYER_SYM, shift: false });
+            }
+        }
+        Ok(Layout { name: name.into(), keys, order, ctrl, base, sym })
+    }
+
+    pub fn at(&self, layer: usize, code: u16) -> Option<Pos> {
+        self.order.iter().copied().find(|p| self.keys[layer][p.0][p.1] == code)
+    }
+
+    pub fn label(&self, layer: usize, p: Pos) -> String {
+        match (layer, p) {
+            (LAYER_FN, (1, 5)) => "Autoc".into(), // the firmware handles these two keys (ms_qmk.c)
+            (LAYER_FN, (2, 5)) => "Game".into(),
+            _ => label(self.keys[layer][p.0][p.1]),
+        }
+    }
+
+    pub fn hold(&self, layer: usize) -> Option<Pos> {
+        self.at(0, if layer == LAYER_FN { KC_FN } else { KC_SYM })
+    }
+
+    pub fn shift(&self) -> Option<Pos> {
+        self.at(0, 0xE1)
+    }
+
+    /// The keys to press for one character, or None if the layout cannot type it.
+    pub fn strokes(&self, c: char, prefer_sym: bool) -> Option<Vec<Stroke>> {
+        let pick = |c: char| {
+            let s = self.sym.get(&c);
+            if prefer_sym && s.is_some() { s } else { self.base.get(&c).or(s) }.copied()
+        };
+        let low = c.to_lowercase().next().unwrap_or(c);
+        if low != c {
+            let mut s = self.strokes(low, prefer_sym)?;
+            s.last_mut()?.shift = true;
+            return Some(s);
+        }
+        if let Some((accent, letter)) = split_accent(c) {
+            return Some(vec![pick(accent)?, pick(letter)?]);
+        }
+        let s = pick(c)?;
+        Some(if "´`~^".contains(c) { vec![s, *self.base.get(&' ')?] } else { vec![s] })
+    }
+}
+
+pub fn finger(p: Pos) -> String {
+    let side = if p.0 < 5 { "left" } else { "right" };
+    if p.0 % 5 == 4 {
+        return format!("{side} thumb");
+    }
+    format!("{side} {} finger", ["little", "little", "ring", "middle", "index", "index"][p.1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_character_of_the_word_lists_can_be_typed() {
+        for n in ["enthium", "colemak"] {
+            let l = Layout::named(n).unwrap();
+            for w in [include_str!("../assets/en.txt"), include_str!("../assets/pt.txt")] {
+                for c in w.chars().filter(|c| *c != '\n') {
+                    assert!(l.strokes(c, false).is_some(), "{n} cannot type {c}");
+                }
+            }
+            let a = l.strokes('Ã', false).unwrap();
+            assert!(a.len() == 2 && !a[0].shift && a[1].shift);
+            assert_eq!(l.strokes('~', true).unwrap().len(), 2);
+            assert!(l.hold(LAYER_FN).is_some() && l.hold(LAYER_SYM).is_some() && l.shift().is_some());
+        }
+    }
+}

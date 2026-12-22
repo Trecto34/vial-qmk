@@ -1,0 +1,20 @@
+# Silakka54 PC tools
+
+- `silakka-trainer/`: Rust project with two programs.
+  - `silakka-trainer`: typing trainer for the active layout and all its layers.
+  - `silakka-panel`: key map and live WPM panel (Wayland layer shell).
+- `layouts/`: Vial layouts, Enthium (EN + PT-BR) and Colemak-DH. `.vil` is for Vial, `.json` is for the scripts and the Rust programs.
+- `scripts/silakka-layout enthium|colemak`: writes a layout to the keyboard and verifies it (direct USB port only).
+- `scripts/watch-flash-apply-colemak.py`: writes the active layout again after a firmware flash.
+- `systemd/`: user services that start the panel (Hyprland and niri).
+
+The host layout must be `br` (ABNT2). The programs read the layouts from `~/Projects/silakka54-firmware/`
+and the active layout name (`KEYBOARD = "enthium"`) from `~/.config/hypr/config/variables.lua`.
+
+    cd silakka-trainer
+    cargo test --release
+    cargo build --release
+    install -m755 target/release/silakka-{trainer,panel} ~/.local/bin/
+
+Word counts (`assets/en.txt`, `assets/pt.txt`) come from public text sets, English from OASST2.
+The font is Space Grotesk, SIL Open Font License (`assets/OFL.txt`).

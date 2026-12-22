@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Switch the Silakka54 (direct USB only, not the KVM) and the Hyprland binds: silakka-layout colemak|enthium"""
+import importlib, json, os, re, struct, sys
+
+P = "/home/trecto/Projects/silakka54-firmware"
+FILES = {"colemak": "vial-raw-colemak-2026-12-22.json", "enthium": "vial-raw-enthium-pt.json"}
+HYPR = "/home/trecto/.config/hypr/config/variables.lua"
+KO = ("trigger", "replacement", "layers", "trigger_mods", "negative_mod_mask", "suppressed_mods", "options")
+
+if len(sys.argv) != 2 or sys.argv[1] not in FILES:
+    sys.exit(__doc__)
+name = sys.argv[1]
+sys.path.insert(0, P)
+kb = importlib.import_module("watch-flash-apply-colemak")
+dev, _ = kb.find_direct_vial_hidraw()
+if not dev:
+    sys.exit("Keyboard not found. Connect it directly to the PC, not through the KVM.")
+want = json.load(open(f"{P}/{FILES[name]}"))
+fd, xfer = kb.open_and_xfer(dev)
+
+
+def bad_keys():
+    return [(l, r, c, kc) for l, layer in enumerate(want["layout_raw"]) for r, row in enumerate(layer) for c, kc in enumerate(row)
+            if struct.unpack(">H", xfer(bytes([4, l, r, c]))[4:6])[0] != kc]
+
+
+def bad_overrides():
+    out = []
+    for i, k in enumerate(want["key_override_raw"]):
+        raw = struct.pack("<HHHBBBB", *(k[f] for f in KO))
+        if xfer(bytes([0xFE, 0x0D, 5, i]))[1:11] != raw:
+            out.append((i, raw))
+    return out
+
+
+for l, r, c, kc in bad_keys():
+    xfer(struct.pack(">BBBBH", 5, l, r, c, kc))
+for i, raw in bad_overrides():
+    xfer(bytes([0xFE, 0x0D, 6, i]) + raw)
+left = len(bad_keys()) + len(bad_overrides())
+os.close(fd)
+if left:
+    sys.exit(f"{left} entries did not verify. Run the command again.")
+s = open(HYPR).read()
+s, n = re.subn(r'(?m)^KEYBOARD\s*=.*$', f'KEYBOARD = "{name}"', s)
+assert n == 1, "KEYBOARD line not found in variables.lua"
+open(HYPR, "w").write(s)
+print(f"{name}: keyboard verified, Hyprland binds switched")

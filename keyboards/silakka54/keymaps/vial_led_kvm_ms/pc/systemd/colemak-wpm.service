@@ -1,0 +1,14 @@
+[Unit]
+Description=Colemak DH live WPM counter (Silakka54 keyboard)
+PartOf=graphical-session.target
+After=graphical-session.target
+# niri only: the pop-up is made for mako; in Hyprland it starts mako, which blocks noctalia notifications
+ConditionEnvironment=XDG_CURRENT_DESKTOP=niri
+
+[Service]
+ExecStart=%h/.local/bin/silakka-panel
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

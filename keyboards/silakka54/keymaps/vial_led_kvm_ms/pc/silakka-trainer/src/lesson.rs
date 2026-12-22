@@ -1,0 +1,365 @@
+//! Courses, lesson text and the running lesson.
+use crate::brain::{plain, Brain, Course, Press, LETTERS};
+use crate::layout::{split_accent, Layout, Pos, Stroke, LAYER_FN, LAYER_PAD, LAYER_SYM};
+use std::collections::BTreeSet;
+use winit::keyboard::KeyCode;
+
+pub struct KeyDef {
+    pub show: String,
+    pub code: KeyCode,
+    pub hid: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+}
+
+pub enum Want {
+    Char(char, Vec<Stroke>),
+    Key(usize), // index in the key list of the course
+}
+
+pub struct Tok {
+    pub show: String,
+    pub item: Option<String>,
+    pub want: Want,
+}
+
+const SNIPPETS: [&str; 20] = [
+    "cd ~/.config/hypr", "git commit -m \"fix\"", "ls -la | grep foo", "x = (a + b) * 2;", "if (x != null) { y = [1]; }",
+    "echo $HOME && pwd", "<div id='main'>", "user@host:/tmp", "# TODO: check_this", "a[i] >= 0 ? 'yes' : 'no'", "rm -i ./old_file",
+    "foo_bar(\"baz\", 10);", "sudo pacman -Syu", "curl -s http://localhost:8080/", "100% & more", "C:\\temp\\new",
+    "{ \"key\": \"value\" }", "for f in *.txt; do", "s/^foo$/bar/", "let y = x > 3 && z < 7;",
+];
+
+pub fn courses() -> Vec<Course> {
+    let chars = |s: &str| s.chars().map(String::from).collect();
+    let shows = |v: Vec<KeyDef>| v.into_iter().map(|k| k.show).collect();
+    vec![
+        Course { id: LETTERS, items: chars("abcdefghijklmnopqrstuvwxyz"), start: 6, ease: 1.0 },
+        Course { id: "accents", items: chars("~´ç^A`"), start: 2, ease: 1.4 },
+        Course { id: "symbols", items: chars("-/_:\"~=&|;()@*{}[]><#$+?!'%\\^"), start: 4, ease: 1.6 },
+        Course { id: "numbers", items: chars("1234567890"), start: 4, ease: 1.3 },
+        Course { id: "nav", items: shows(nav_keys()), start: 4, ease: 1.5 },
+        Course { id: "numpad", items: shows(pad_keys()), start: 4, ease: 1.3 },
+        Course { id: "mix", items: vec!["mix".into()], start: 1, ease: 1.3 },
+    ]
+}
+
+pub fn nav_keys() -> Vec<KeyDef> {
+    use KeyCode::*;
+    let k = |show: &str, code, hid, ctrl, shift| KeyDef { show: show.into(), code, hid, ctrl, shift };
+    let mut v = vec![
+        k("←", ArrowLeft, 0x50, false, false), k("↓", ArrowDown, 0x51, false, false), k("↑", ArrowUp, 0x52, false, false),
+        k("→", ArrowRight, 0x4F, false, false), k("Home", Home, 0x4A, false, false), k("End", End, 0x4D, false, false),
+        k("Del", Delete, 0x4C, false, false), k("PgUp", PageUp, 0x4B, false, false), k("PgDn", PageDown, 0x4E, false, false),
+        k("Ctrl →", ArrowRight, 0x4F, true, false), k("Ctrl ←", ArrowLeft, 0x50, true, false), k("Shift →", ArrowRight, 0x4F, false, true),
+        k("Shift ←", ArrowLeft, 0x50, false, true), k("Shift ↑", ArrowUp, 0x52, false, true), k("Shift ↓", ArrowDown, 0x51, false, true),
+        k("Ctrl Shift →", ArrowRight, 0x4F, true, true), k("Ctrl Shift ←", ArrowLeft, 0x50, true, true),
+    ];
+    for (i, c) in [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10].into_iter().enumerate() {
+        v.push(k(&format!("F{}", i + 1), c, 0x3A + i as u16, false, false));
+    }
+    v
+}
+
+pub fn pad_keys() -> Vec<KeyDef> {
+    use KeyCode::*;
+    [("4", Numpad4, 0x5C), ("5", Numpad5, 0x5D), ("6", Numpad6, 0x5E), ("7", Numpad7, 0x5F), ("8", Numpad8, 0x60), ("9", Numpad9, 0x61),
+     ("1", Numpad1, 0x59), ("2", Numpad2, 0x5A), ("3", Numpad3, 0x5B), ("0", Numpad0, 0x62), ("+", NumpadAdd, 0x57),
+     ("-", NumpadSubtract, 0x56), ("*", NumpadMultiply, 0x55), ("/", NumpadDivide, 0x54), ("Enter", NumpadEnter, 0x58)]
+        .into_iter().map(|(s, code, hid)| KeyDef { show: s.into(), code, hid, ctrl: false, shift: false }).collect()
+}
+
+pub fn keys_of(id: &str) -> Vec<KeyDef> {
+    match id { "nav" => nav_keys(), "numpad" => pad_keys(), _ => vec![] }
+}
+
+/// Letters that the little fingers type.
+pub fn hard_letters(l: &Layout) -> BTreeSet<char> {
+    ('a'..='z').filter(|c| l.strokes(*c, false).is_some_and(|s| s[0].p.1 < 2 && s[0].p.0 % 5 < 4)).collect()
+}
+
+fn item_of(id: &str, c: char) -> Option<String> {
+    match id {
+        "accents" => {
+            let low = c.to_lowercase().next().unwrap_or(c);
+            if low == 'ç' { Some("ç".into()) } else if let Some(a) = split_accent(low) { Some(a.0.into()) } else { (low != c).then(|| "A".into()) }
+        }
+        "mix" => (c != ' ').then(|| "mix".into()),
+        "symbols" => (!c.is_alphanumeric() && !" .,".contains(c)).then(|| c.into()),
+        "numbers" => c.is_ascii_digit().then(|| c.into()),
+        _ => c.is_ascii_lowercase().then(|| c.into()),
+    }
+}
+
+fn capital(w: &str) -> String {
+    let mut c = w.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// Text of one lesson. `limit` holds the letters that the user already learns (guided mode).
+fn text(b: &mut Brain, id: &str, focus: &str, limit: Option<&BTreeSet<char>>) -> String {
+    let fits = |w: &str| limit.is_none_or(|l| w.chars().all(|c| {
+        let c = split_accent(c).map_or(c, |x| x.1);
+        c == 'ç' || !c.is_alphabetic() || l.contains(&c.to_ascii_lowercase())
+    }));
+    let open: BTreeSet<char> = b.st.courses[id].open.iter().flat_map(|s| s.chars()).collect();
+    let mut out: Vec<String> = vec![];
+    let full = |out: &Vec<String>, n: usize| out.iter().map(|w| w.chars().count() + 1).sum::<usize>() >= n;
+    match id {
+        LETTERS => out = b.letter_lesson(),
+        "accents" => {
+            let has = |w: &str| w.chars().filter_map(|c| item_of("accents", c)).collect::<Vec<_>>();
+            let all: Vec<String> = b.words.iter().filter(|w| w.pt).map(|w| w.w.clone())
+                .filter(|w| { let h = has(w); !h.is_empty() && h.iter().all(|x| open.contains(&x.chars().next().unwrap())) }).collect();
+            let near: Vec<String> = all.iter().filter(|w| fits(w)).cloned().collect();
+            let pool = if near.len() < 10 { all } else { near };
+            let mut again: Vec<String> = b.missed_words().into_iter().filter(|w| pool.contains(w)).take(3).collect();
+            while !full(&out, 100) {
+                let it = b.pick(id, focus);
+                let hot: Vec<&String> = pool.iter().filter(|w| has(w).contains(&it)).collect();
+                let w = if out.len() % 4 == 1 && !again.is_empty() { again.remove(0) }
+                    else if hot.is_empty() { pool[b.rng.below(pool.len())].clone() } else { hot[b.rng.below(hot.len())].clone() };
+                out.push(if open.contains(&'A') && (it == "A" || b.rng.f() < 0.25) { capital(&w) } else { w });
+            }
+        }
+        "symbols" => {
+            let snip: Vec<&str> = SNIPPETS.into_iter().filter(|s| fits(s) && s.chars().all(|c| item_of(id, c).is_none_or(|_| open.contains(&c)))).collect();
+            let words: Vec<String> = b.words.iter().filter(|w| !w.pt && w.w.len() < 6 && plain(&w.w) && fits(&w.w)).take(300).map(|w| w.w.clone()).collect();
+            while !full(&out, 90) {
+                if !snip.is_empty() && b.rng.f() < 0.25 {
+                    out.push(snip[b.rng.below(snip.len())].into());
+                    continue;
+                }
+                let s = b.pick(id, focus);
+                let (x, y) = (&words[b.rng.below(words.len())], &words[b.rng.below(words.len())]);
+                const PAIRS: [&str; 6] = ["()", "[]", "{}", "<>", "\"\"", "''"];
+                // A bracket whose partner is still closed is typed alone.
+                let both = PAIRS.iter().find(|p| p.contains(s.as_str())).filter(|p| p.chars().all(|c| open.contains(&c)));
+                out.push(match (both, s.as_str()) {
+                    (Some(p), _) => format!("{}{x}{}", &p[..1], &p[1..]),
+                    (_, "-" | "/" | "_" | ":" | "=" | "&" | "|" | "@" | "*" | "+" | "\\") => format!("{x}{s}{y}"),
+                    (_, "#" | "$" | "~" | "^" | "(" | "[" | "{" | "<") => format!("{s}{x}"),
+                    _ => format!("{x}{s}"),
+                });
+            }
+        }
+        "numbers" => while !full(&out, 65) {
+            let n = 2 + b.rng.below(3);
+            out.push((0..n).map(|_| b.pick(id, focus)).collect());
+        },
+        _ => {
+            let lang = b.st.lang.clone();
+            let pool: Vec<String> = [false, true].into_iter().filter(|pt| lang == "both" || (lang == "pt") == *pt)
+                .flat_map(|pt| b.words.iter().filter(move |w| w.pt == pt).take(1500)).map(|w| w.w.clone()).collect();
+            while !full(&out, 150) {
+                if b.rng.f() < 0.35 {
+                    out.push(SNIPPETS[b.rng.below(SNIPPETS.len())].into());
+                } else {
+                    let n = 4 + b.rng.below(4);
+                    let mut s: Vec<String> = (0..n).map(|_| pool[b.rng.below(pool.len())].clone()).collect();
+                    s[0] = capital(&s[0]);
+                    if n > 5 {
+                        s[2].push(',');
+                    }
+                    out.push(s.join(" ") + [".", ".", "?", "!"][b.rng.below(4)]);
+                }
+            }
+        }
+    }
+    out.join(" ")
+}
+
+pub struct Lesson {
+    pub id: &'static str,
+    pub focus: String,
+    pub toks: Vec<Tok>,
+    pub keys: Vec<KeyDef>,
+    pub i: usize,
+    pub dead: bool,  // the accent key is down, the letter comes next
+    pub miss: bool,  // the current key already had an error
+    pub bad: BTreeSet<usize>,
+    pub last: Option<f64>, // seconds
+    pub time: f64,         // active seconds
+    strokes: usize,
+    word: String,
+    word_bad: bool,
+}
+
+pub struct Hint {
+    pub go: Option<Pos>,
+    pub hold: Vec<(Pos, String)>,
+    pub layer: usize,
+}
+
+impl Lesson {
+    pub fn new(b: &mut Brain, l: &Layout, id: &'static str, guided: bool) -> Lesson {
+        let (focus, keys) = (b.focus(id), keys_of(id));
+        let mut toks = vec![];
+        if !keys.is_empty() {
+            for _ in 0..30 {
+                let mut it = b.pick(id, &focus);
+                if toks.last().is_some_and(|t: &Tok| t.show == it) {
+                    it = b.pick(id, &focus); // fewer repeats of the same key
+                }
+                let k = keys.iter().position(|k| k.show == it).expect("known key");
+                toks.push(Tok { show: it.clone(), item: Some(it), want: Want::Key(k) });
+            }
+        } else {
+            let letters: BTreeSet<char> = b.st.courses[LETTERS].open.iter().flat_map(|s| s.chars()).collect();
+            let t = text(b, id, &focus, guided.then_some(&letters));
+            let sym = id == "symbols" || id == "mix";
+            for c in t.chars() {
+                if let Some(s) = l.strokes(c, sym) {
+                    toks.push(Tok { show: c.into(), item: item_of(id, c), want: Want::Char(c, s) });
+                }
+            }
+        }
+        Lesson { id, focus, toks, keys, i: 0, dead: false, miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, word: String::new(), word_bad: false }
+    }
+
+    pub fn layer(&self) -> usize {
+        match self.id { "nav" => LAYER_FN, "numpad" => LAYER_PAD, _ => 0 }
+    }
+
+    pub fn done(&self) -> bool {
+        self.i >= self.toks.len()
+    }
+
+    fn prev_letter(&self) -> Option<char> {
+        match self.toks.get(self.i.checked_sub(1)?)?.want { Want::Char(c, _) => Some(c), _ => None }
+    }
+
+    pub fn right(&mut self, b: &mut Brain, now: f64) {
+        let t = &self.toks[self.i];
+        let n = if let Want::Char(_, s) = &t.want { s.len() } else { 1 };
+        let gap = self.last.map(|l| (now - l).max(0.0));
+        // The first key, a key after an error, and a long pause do not tell the real speed.
+        let ms = gap.filter(|g| !self.miss && *g < 6.0).map(|g| g * 1000.0 / n as f64);
+        let ch = if let Want::Char(c, _) = t.want { Some(c) } else { None };
+        if !self.miss {
+            b.press(self.id, Press { item: t.item.as_deref(), prev: self.prev_letter(), ch, ms, ok: true });
+        }
+        if let Some(g) = gap {
+            self.time += g.min(6.0);
+            self.strokes += n;
+        }
+        self.word_bad |= self.miss;
+        if let Some(c) = ch.filter(|c| *c != ' ') {
+            self.word.extend(c.to_lowercase());
+        }
+        let last = self.i + 1 == self.toks.len();
+        if (ch == Some(' ') || last) && !self.word.is_empty() {
+            if self.id == LETTERS || self.id == "accents" {
+                b.word_done(&self.word, !self.word_bad);
+            }
+            self.word.clear();
+            self.word_bad = false;
+        }
+        self.last = Some(now);
+        self.i += 1;
+        self.miss = false;
+        self.dead = false;
+    }
+
+    pub fn wrong(&mut self, b: &mut Brain, got: Option<char>) {
+        self.dead = false;
+        if self.miss {
+            return; // one error for each key
+        }
+        self.miss = true;
+        self.bad.insert(self.i);
+        let t = &self.toks[self.i];
+        let ch = if let Want::Char(c, _) = t.want { Some(c) } else { None };
+        b.press(self.id, Press { item: t.item.as_deref(), prev: self.prev_letter(), ch, ms: None, ok: false });
+        if let (Some(w), Some(g)) = (ch, got) {
+            b.confuse(w, g);
+        }
+    }
+
+    pub fn wpm(&self) -> f64 {
+        if self.time > 0.0 { self.strokes as f64 / 5.0 / (self.time / 60.0) } else { 0.0 }
+    }
+
+    pub fn acc(&self) -> f64 {
+        let n = self.i + self.miss as usize;
+        if n == 0 { 1.0 } else { 1.0 - self.bad.len() as f64 / n as f64 }
+    }
+
+    /// What to press now.
+    pub fn hint(&self, l: &Layout) -> Option<Hint> {
+        Some(match &self.toks.get(self.i)?.want {
+            Want::Key(k) => {
+                let (k, layer) = (&self.keys[*k], self.layer());
+                let mut hold = vec![];
+                if layer == LAYER_FN {
+                    hold.extend(l.hold(LAYER_FN).map(|p| (p, "Fn".to_string())));
+                    if k.ctrl {
+                        hold.extend(l.at(LAYER_FN, 0xE0).map(|p| (p, "Ctrl".to_string())));
+                    }
+                    if k.shift {
+                        hold.extend(l.at(LAYER_FN, 0xE1).map(|p| (p, "Shift".to_string())));
+                    }
+                }
+                let go = l.at(layer, k.hid).or_else(|| if k.hid == 0x62 { l.at(LAYER_PAD, 0x5702) } else { None });
+                Hint { go, hold, layer }
+            }
+            Want::Char(_, s) => {
+                let s = s[(self.dead && s.len() > 1) as usize];
+                let mut hold = vec![];
+                if s.layer == LAYER_SYM {
+                    hold.extend(l.hold(LAYER_SYM).map(|p| (p, l.label(0, p))));
+                }
+                if s.shift {
+                    hold.extend(l.shift().map(|p| (p, "Shift".to_string())));
+                }
+                Hint { go: Some(s.p), hold, layer: s.layer }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain::State;
+
+    /// Every course, both layouts: play lessons until all keys are open; each key must have a hint.
+    #[test]
+    fn every_course_can_be_finished() {
+        for name in ["enthium", "colemak"] {
+            let l = Layout::named(name).unwrap();
+            let mut b = Brain::new(State::default(), courses(), hard_letters(&l), 42, 1e9);
+            for c in courses() {
+                let mut n = 0;
+                loop {
+                    let mut le = Lesson::new(&mut b, &l, c.id, n % 2 == 0);
+                    assert!(le.toks.len() >= 30, "{} is too short", c.id);
+                    while !le.done() {
+                        let h = le.hint(&l).unwrap();
+                        assert!(h.go.is_some(), "{name} {}: no key for {}", c.id, le.toks[le.i].show);
+                        if let Some(it) = &le.toks[le.i].item {
+                            assert!(b.st.courses[c.id].open.contains(it), "{}: {it} is closed", c.id);
+                        }
+                        b.now += 0.2;
+                        if le.i == 3 && !le.miss {
+                            le.wrong(&mut b, Some('x'));
+                            le.wrong(&mut b, Some('x'));
+                        }
+                        let now = b.now;
+                        le.right(&mut b, now);
+                    }
+                    assert_eq!(le.bad.len(), 1);
+                    b.finish(c.id, le.wpm(), le.acc());
+                    n += 1;
+                    if b.st.courses[c.id].open.len() == c.items.len() && n > 3 {
+                        break;
+                    }
+                    assert!(n < 300, "{name} {} stays at {:?}", c.id, b.st.courses[c.id].open);
+                }
+                println!("{name} {}: all open after {n} lessons", c.id);
+            }
+            let seen: BTreeSet<&str> = (0..40).map(|_| b.guide()).collect();
+            assert!(seen.len() == 6, "guided mode must use all six courses: {seen:?}");
+        }
+    }
+}
