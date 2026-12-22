@@ -4,7 +4,7 @@
 #include QMK_KEYBOARD_H
 #include "ms/ms_qmk.h"
 
-// v4.1: dedicated game layer (autocorrect hard-bypass + SOCD + combo buffer)
+// v4.1: dedicated game layer (autocorrect hard-bypass + SOCD)
 enum silakka_layers { _BASE = 0, _FN = 1, _GAME = 6 };
 
 const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
@@ -51,7 +51,7 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
         KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,                            KC_TRNS,  KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS, KC_TRNS,
                                             KC_TRNS, KC_TRNS, KC_TRNS,           KC_TRNS,  KC_TRNS,  KC_TRNS
     ),
-    [_GAME] = LAYOUT(  // v4.1: game layer -- hard-freezes autocorrect + enables SOCD/combo input
+    [_GAME] = LAYOUT(  // v4.1: game layer -- hard-freezes autocorrect + enables SOCD
         KC_ESC,  KC_1,    KC_2,    KC_3,    KC_4,    KC_5,                               KC_6,    KC_7,    KC_8,    KC_9,    KC_0,    KC_MINS,
         KC_TAB,  KC_Q,    KC_W,    KC_E,    KC_R,    KC_T,                               KC_Y,    KC_U,    KC_I,    KC_O,    KC_P,    KC_BSPC,
         KC_LCTL, KC_A,    KC_S,    KC_D,    KC_F,    KC_G,                               KC_H,    KC_J,    KC_K,    KC_L,    KC_SCLN, KC_QUOT,
@@ -87,12 +87,16 @@ enum rgb_layers {
     RGB_LAYER_6,
     RGB_LAYER_7,
     RGB_LAYER_PT,
-    RGB_LAYER_CAPS
+    RGB_LAYER_CAPS,
+    RGB_LAYER_AI_OFF, // appended: the right half maps layer bits by index, so never insert before PT/CAPS
+    RGB_LAYER_GAME    // appended last: gaming (layer 6) = green on the right half only
 };
 
 // Dim general brightness (28/255) for layers, Caps, and right-only PT-BR indicator.
-#define LED_DIM_VAL 28
-#define LED_PT_VAL  28
+// AI bypass uses a separate, much dimmer left-only green (8/255).
+#define LED_DIM_VAL     28
+#define LED_PT_VAL      28
+#define LED_AI_OFF_VAL  8
 
 // Define lighting layers for the RP2040 LEDs (LED 0 = Left, LED 1 = Right)
 const rgblight_segment_t PROGMEM rgb_l0[] =
@@ -119,14 +123,22 @@ const rgblight_segment_t PROGMEM rgb_l6[] =
 const rgblight_segment_t PROGMEM rgb_l7[] =
     RGBLIGHT_LAYER_SEGMENTS({0, 2, 0, 0, LED_DIM_VAL});      // dim white
 
-// Right half ONLY (index 1, count 1): bright green when Portuguese model is active
+// Both halves (index 0, count 2): very dim red while AI autocorrect is bypassed.
+const rgblight_segment_t PROGMEM rgb_ai_off[] =
+    RGBLIGHT_LAYER_SEGMENTS({0, 2, 0, 255, LED_AI_OFF_VAL});
+
+// Right half ONLY (index 1, count 1): dim green when Portuguese model is active
 const rgblight_segment_t PROGMEM rgb_pt[] =
     RGBLIGHT_LAYER_SEGMENTS({1, 1, 85, 255, LED_PT_VAL});
 
 const rgblight_segment_t PROGMEM rgb_caps[] =
     RGBLIGHT_LAYER_SEGMENTS({0, 2, 0, 255, LED_DIM_VAL});    // dim red
 
-// Priority order (later wins): layers 0..7 < PT-BR right-side indicator < Caps Lock
+// Right half ONLY (index 1, count 1): dim green while gaming (layer 6, Fn+G)
+const rgblight_segment_t PROGMEM rgb_game[] =
+    RGBLIGHT_LAYER_SEGMENTS({1, 1, 85, 255, LED_DIM_VAL});
+
+// Priority order (later wins): layers 0..7 < right PT-BR < Caps Lock < left AI-off (AI-off is off while Caps is on) < right gaming
 const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(
     rgb_l0,
     rgb_l1,
@@ -137,7 +149,9 @@ const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(
     rgb_l6,
     rgb_l7,
     rgb_pt,
-    rgb_caps
+    rgb_caps,
+    rgb_ai_off,
+    rgb_game
 );
 
 // Global vars
@@ -145,6 +159,7 @@ static uint8_t current_layer = 0;
 static bool caps_lock = false;
 static bool caps_word = false;
 static bool pt_active = false;
+static bool ai_bypassed = false;
 
 static void rgb_render_state(void) {
     if (!is_keyboard_master()) return;
@@ -157,10 +172,17 @@ static void rgb_render_state(void) {
     rgblight_set_layer_state(RGB_LAYER_3, current_layer == 3 && !caps);
     rgblight_set_layer_state(RGB_LAYER_4, current_layer == 4 && !caps);
     rgblight_set_layer_state(RGB_LAYER_5, current_layer == 5 && !caps);
-    rgblight_set_layer_state(RGB_LAYER_6, current_layer == 6 && !caps);
     rgblight_set_layer_state(RGB_LAYER_7, current_layer == 7 && !caps);
 
-    // Bright right-half indicator when Portuguese model is active
+    // Gaming (layer 6): green on the right half only. Layer 6 has no light of its own.
+    bool game = current_layer == 6 && !caps;
+    rgblight_set_layer_state(RGB_LAYER_6, false);
+    rgblight_set_layer_state(RGB_LAYER_GAME, game);
+
+    // Very dim red on both halves while autocorrect is bypassed (Fn+T). Gaming shows its own light.
+    rgblight_set_layer_state(RGB_LAYER_AI_OFF, ai_bypassed && !caps && !game);
+
+    // Dim right-half indicator when Portuguese model is active
     rgblight_set_layer_state(RGB_LAYER_PT, pt_active && !caps);
 
     // Caps overrides everything
@@ -175,14 +197,17 @@ void keyboard_post_init_user(void) {
     ms_qmk_init();
     ms_qmk_game_layer(layer_state_is(_GAME));  // v4.1: freeze fixes while gaming
     pt_active = ms_qmk_is_pt_active();
+    ai_bypassed = ms_qmk_is_ai_bypassed();
     rgb_render_state();
 }
 
 void housekeeping_task_user(void) {
     ms_qmk_work();
     bool pt_now = ms_qmk_is_pt_active();
-    if (pt_now != pt_active) {
+    bool ai_now = ms_qmk_is_ai_bypassed();
+    if (pt_now != pt_active || ai_now != ai_bypassed) {
         pt_active = pt_now;
+        ai_bypassed = ai_now;
         rgb_render_state();
     }
 }

@@ -46,7 +46,7 @@ static void screen_insert(char c) {
 }
 
 static void type_ch(char c) {
-    if (g_auto) {
+    if (g_auto && !kb_frozen()) {  // matches Core 1: frozen mode skips language detection
         kb_lang_t want = lang_auto_on_char(c, now_ms, g_lang);
         if (want != g_lang) {
             const uint8_t *w = (want == KB_LANG_PT) ? ms_words_pt_data : ms_words_en_data;
@@ -331,21 +331,6 @@ int main(void) {
         else { fail++; printf("FAIL  SOCD: n=%d l=%d o=%d\n", n_ok, l_ok, o_ok); }
     }
 
-    // 20. v4.1 combo buffer: ~8 ms pacing, ~90 ms expiry
-    {
-        ms_combo_clear();
-        ms_combo_push(10, 100);
-        ms_combo_push(11, 100);
-        ms_combo_push(12, 100);
-        uint16_t k1 = ms_combo_poll(100);
-        uint16_t none = ms_combo_poll(105);      // < 8 ms gap
-        uint16_t k2 = ms_combo_poll(109);
-        ms_combo_push(13, 20);                   // stale by 100 ms
-        uint16_t k3 = ms_combo_poll(100 + 91);
-        if (k1 == 10 && none == 0 && k2 == 11 && k3 == 0) { pass++; printf("PASS  combo: 8ms pacing + 90ms expiry\n"); }
-        else { fail++; printf("FAIL  combo: k1=%u none=%u k2=%u k3=%u\n", k1, none, k2, k3); }
-    }
-
     // 21. v4.1 dwell-adaptive tapping term
     {
         for (int i = 0; i < 32; i++) ms_dwell_observe(220);  // slow: keep base
@@ -354,6 +339,104 @@ int main(void) {
         uint16_t fast = ms_adaptive_tapping_term(185);
         if (slow == 185 && fast <= 130) { pass++; printf("PASS  tapping term: %u (slow) -> %u (fast)\n", slow, fast); }
         else { fail++; printf("FAIL  tapping term: slow=%u fast=%u\n", slow, fast); }
+    }
+
+    // 22. Gaming bypass: typing stays verbatim and neither inference nor the
+    // autocorrect learner runs while frozen.
+    {
+        screen[0] = 0; cursor = 0;
+        ms_learn_reset();
+        kb_new_line(); lang_auto_reset();
+        kb_open_v4(ms_v4_model_data, ms_words_en_data, ms_bigrams_en_data, ms_bloom_en_data, KB_LANG_EN);
+        g_lang = KB_LANG_EN;
+        g_auto = true;
+        now_ms = 40000;
+        kb_freeze(true);
+        const char *t = "nad voce ";
+        for (int i = 0; t[i]; i++) {
+            type_ch(t[i]);
+            for (int q = 0; q < 70; q++) { now_ms++; pump(); }
+        }
+        char got[2048]; screen_utf8(got);
+
+        // This sequence produces a transposition boost when unfrozen (test 15).
+        uint32_t now = 45000;
+        const char *bad = "keybaord";
+        for (int i = 0; bad[i]; i++) { kb_key_char(bad[i], now); now += 30; }
+        for (int i = 0; i < 8; i++) { kb_key_backspace(now); now += 25; }
+        const char *good = "keyboard";
+        for (int i = 0; good[i]; i++) { kb_key_char(good[i], now); now += 30; }
+        kb_key_char(' ', now);
+        kb_work(now);
+        float bonus = ms_learn_motor_bonus("keybaord", 8, "keyboard", 8, 30);
+        kb_out_t pending;
+        bool no_pending = !kb_output(&pending);
+        kb_freeze(false);
+        if (strcmp(got, "nad voce ") == 0 && g_lang == KB_LANG_EN && bonus == 0.0f && no_pending) {
+            pass++; printf("PASS  gaming: verbatim input, no language switch, inference or learner updates\n");
+        } else {
+            fail++; printf("FAIL  gaming: got='%s' lang=%d bonus=%.2f pending=%d\n", got, g_lang, bonus, !no_pending);
+        }
+    }
+
+    // 23. Entering the bypass purges a correction that was already queued.
+    {
+        bool control_pending = false, frozen_pending = true;
+        for (int trial = 0; trial < 2; trial++) {
+            ms_learn_reset();
+            kb_new_line();
+            kb_open_v4(ms_v4_model_data, ms_words_en_data, ms_bigrams_en_data, ms_bloom_en_data, KB_LANG_EN);
+            now_ms = 50000 + (uint32_t)trial * 2000;
+            const char *t = "htere ";  // not in the session ignore-list from the undo test
+            for (int i = 0; t[i]; i++) {
+                kb_key_char(t[i], now_ms);
+                for (int q = 0; q < 70; q++) { now_ms++; kb_work(now_ms); }
+            }
+            for (int q = 0; q < 600; q++) { now_ms++; kb_work(now_ms); }
+            kb_out_t o;
+            if (trial == 0) {
+                control_pending = kb_output(&o);
+                while (kb_output(&o)) {}  // clean slate for the frozen trial
+            } else {
+                kb_freeze(true);
+                frozen_pending = kb_output(&o);
+                kb_freeze(false);
+            }
+        }
+        if (control_pending && !frozen_pending) { pass++; printf("PASS  gaming: queued correction purged on entry\n"); }
+        else { fail++; printf("FAIL  gaming: control_pending=%d frozen_pending=%d\n", control_pending, frozen_pending); }
+    }
+
+    // 24. Leaving gaming restores normal autocorrection with clean line state.
+    force_lang = KB_LANG_EN;
+    check("htere ", "there ", 600);
+
+    // 25. MO(1)+G chord: ordinary G passes, the chord toggles once, and both
+    // G and its release are swallowed regardless of which key is released first.
+    {
+        ms_ai_combo_state_t cs = {0};
+        ms_ai_combo_result_t r[12];
+        int n = 0;
+        r[n++] = ms_ai_combo_event(&cs, false, true, true);   // ordinary G press
+        r[n++] = ms_ai_combo_event(&cs, false, true, false);  // ordinary G release
+        r[n++] = ms_ai_combo_event(&cs, true, false, true);   // Fn down
+        r[n++] = ms_ai_combo_event(&cs, false, true, true);   // Fn+G press
+        r[n++] = ms_ai_combo_event(&cs, false, true, false);  // G up before Fn
+        r[n++] = ms_ai_combo_event(&cs, true, false, false);  // Fn up
+        r[n++] = ms_ai_combo_event(&cs, false, true, true);   // G alone again
+        r[n++] = ms_ai_combo_event(&cs, false, true, false);
+        r[n++] = ms_ai_combo_event(&cs, true, false, true);   // Fn down
+        r[n++] = ms_ai_combo_event(&cs, false, true, true);   // Fn+G press
+        r[n++] = ms_ai_combo_event(&cs, true, false, false);  // Fn up before G
+        r[n++] = ms_ai_combo_event(&cs, false, true, false);  // G up
+        bool ok = r[0] == MS_AI_COMBO_PASS && r[1] == MS_AI_COMBO_PASS &&
+                  r[2] == MS_AI_COMBO_PASS && r[3] == MS_AI_COMBO_TOGGLE &&
+                  r[4] == MS_AI_COMBO_SWALLOW && r[5] == MS_AI_COMBO_PASS &&
+                  r[6] == MS_AI_COMBO_PASS && r[7] == MS_AI_COMBO_PASS &&
+                  r[8] == MS_AI_COMBO_PASS && r[9] == MS_AI_COMBO_TOGGLE &&
+                  r[10] == MS_AI_COMBO_PASS && r[11] == MS_AI_COMBO_SWALLOW;
+        if (ok) { pass++; printf("PASS  MO(1)+G: toggle once, swallow chord, either release order\n"); }
+        else { fail++; printf("FAIL  MO(1)+G chord state machine\n"); }
     }
 
     printf("\n%d passed, %d failed\n", pass, fail);

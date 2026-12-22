@@ -21,7 +21,10 @@ v4 replaces the two 169 KB character-level transformers (11.8 ms/step) with a **
 
 ### Syntax-Lock, Gaming Hard-Bypass & Host Mode Push
 - **On-Keyboard Syntax-Lock:** `/ \ : = > < | & $ _ { } [ ] ~ ^ % # @ + *` (and camelCase/PascalCase identifiers, Ctrl/Alt/Esc/Tab/arrows) immediately freeze autocorrect and clear the 5-word lattice for the current line; **reset cleanly on Enter**. Your code and CLI are never mangled, with zero host software.
-- **Gaming hard-bypass:** layer **`_GAME` (layer 6)** completely freezes the fixer — no synthetic Backspaces mid-match, ever. Sustained WASD/QWER chords (> 200 ms) lock it too via the existing chord detector.
+- **Gaming hard-bypass:** layer **`_GAME` (layer 6)** disables only autocorrection — no language detection, learner updates, GRU/Viterbi inference, or synthetic Backspaces; corrections already queued are purged on entry. The 240 MHz overclock, matrix scanning, SOCD, and adaptive response paths stay active. Sustained WASD/QWER chords (> 200 ms) lock it too via the existing chord detector.
+- **Gaming toggle:** **`Fn+G`** (matched by the G key of the active layer, or `MS_TOGG`) toggles only the `_GAME` layer (6). Fn is `MO(1)`, or `MO(7)` on the gaming layer. The G press/release is swallowed.
+- **Manual AI-bypass:** **`Fn+T`** (matrix row 1, column 5, on every layer) toggles only the autocorrect bypass, so the two switches never block each other. SOCD (when set with `MS_SOCD`) is active in both modes.
+- **AI-off indicator:** while a bypass source is active (Fn+T, host non-PROSE, or profile OFF), **both halves** glow very dim red at **8/255**. `_GAME` shows dim green on the right half only. Caps Lock overrides both.
 - **Vial Raw HID host mode push:** a 1-byte packet (`[0x5A, mode]`, modes `PROSE/CODE/TERM/GAME/SECRET`, `raw_hid_receive_kb`) lets a PC watcher govern the keyboard; `makes-sense-ref/host_mode_watcher.py` watches Hyprland's `activewindow` (kitty → TERM, nvim/code/burpsuite → CODE, Steam → GAME) and reconnects automatically across KVM switches. On hosts without the watcher, on-keyboard Syntax-Lock still covers you.
 
 ### Bilingual Collision & Retro-Fix Fixes
@@ -40,7 +43,9 @@ v4 replaces the two 169 KB character-level transformers (11.8 ms/step) with a **
 ### Adaptive Gaming & Input Shaping
 - **Dwell-APM-adaptive `TAPPING_TERM`** (~185 ms → 125 ms in fast bursts, 135–145 ms floor for home-row mod-taps with an opposite-hand key held) via the new `vial_user_tapping_term()` weak hook in `quantum/vial.c` — no duplicate-symbol conflict with `VIAL_TAP_DANCE_ENABLE`.
 - **Layer-gated hardware SOCD** on `_GAME`: `OFF / NEUTRAL` (A+D = neither, CS2 anti-cheat safe) `/ LAST_WIN`, cycled with the new **MS SOCD** keycode and persisted in the Flash ring.
-- **Frame-accurate combo input buffer:** 8-slot ring, ~8 ms tap pacing, ~90 ms expiry (`ms_qmk_combo_push()`).
+- **Gaming-only fast debounce:** in gaming mode (`_GAME` or Fn+T) the left half uses `asym_eager_defer_pk` (press sent at the first edge, release filtered 5 ms). Normal typing keeps the QMK default `sym_defer_g` 5 ms, because eager debounce doubled letters. The right half always uses the 5 ms default.
+- **Key-state re-send:** every settled HID key state is sent again 20 ms and 120 ms after it changed, so a key-up lost by the KVM or the host cannot leave a key auto-repeating.
+- **Watchdog in USB suspend:** the watchdog is also fed in the USB-suspend loop, so a KVM switch or host sleep longer than 4 s no longer reboots the keyboard.
 
 ## v3.1 – previous architecture (superseded)
 
@@ -108,10 +113,10 @@ Run `make clean` between `MASTER_LEFT` and `MASTER_RIGHT` builds. Flash the resu
 - On-keyboard transformer architecture & English `S1` model: [makes-sense/keyboard-36kb](https://huggingface.co/makes-sense/keyboard-36kb) / [narasim-teja/halo](https://github.com/narasim-teja/halo)
 
 ## v4.2 capacity test suite (tests/)
-594 generated cases across 4 tiers (T1 EASY -> T4 HUMAN-LEVEL) + the 37-test regression
+594 generated cases across 4 tiers (T1 EASY -> T4 HUMAN-LEVEL) + the 41-test regression
 suite, run on the exact firmware C engine on PC. See tests/README.md. Current baseline
 (v4.2.1 dropout-free GRU retrain + subject-verb agreement rules):
-T1 91.8% | T2 87.9% | T3 84.1% | T4 69.9% | 36/37 regressions (cafe-accent margin).
+T1 91.8% | T2 87.9% | T3 84.1% | T4 69.9% | 40/41 regressions (cafe-accent margin).
 The suite hunt fixed 15+ real engine bugs: uint32 overflow that killed both Tier-2 Blooms,
 lattice anchor drift after the 5-slot window shift, spurious EN<->PT flips on shared
 homographs (so/ate/era), space-shift hijacks (tenso/trocara/pao-tipo), de-accenting

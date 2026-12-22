@@ -2130,7 +2130,15 @@ void kb_freeze(bool on) {
     if (on == hard_frozen) return;
     hard_frozen = on;
     if (on) {
-        lat_reset(); job = JOB_IDLE; retro_pending = false;
+        // Gaming/code/term bypass: cancel in-flight inference and discard every
+        // queued correction before it can reach Core 0's HID replay queue.
+        job = JOB_IDLE;
+        lat_len = 0;
+        lat_base_valid = false;
+        retro_pending = false;
+        retro_pending_second = false;
+        output_head = 0;
+        output_count = 0;
     } else {
         syntax_locked = false;
         forget(true);  // clean line state when the game/host lock lifts
@@ -2141,7 +2149,7 @@ bool kb_frozen(void) { return hard_frozen; }
 
 kb_verdict_t kb_key_char(char c, uint32_t now) {
     (void)now;
-    if (mode == KB_OFF) return KB_PASS;
+    if (mode == KB_OFF || hard_frozen) return KB_PASS;  // no learner, language model, or lattice work
     job = JOB_IDLE;
     ms_learn_char((uint8_t)c, now);
     if (is_syntax_char(c)) {  // Syntax-Lock: freeze the current token/line, reset on Enter
@@ -2150,7 +2158,6 @@ kb_verdict_t kb_key_char(char c, uint32_t now) {
         retro_pending = false;
         return KB_PASS;
     }
-    if (hard_frozen) return KB_PASS;  // game layer / host GAME mode: pass everything, no fixes
     if (syntax_locked) return KB_PASS;
     if (!known) {
         if (c == ' ') { line_length = 0; known = true; lat_reset(); }
@@ -2178,10 +2185,10 @@ kb_verdict_t kb_key_char(char c, uint32_t now) {
 
 kb_verdict_t kb_key_backspace(uint32_t now) {
     (void)now;
-    if (mode == KB_OFF) return KB_PASS;
+    if (mode == KB_OFF || hard_frozen) return KB_PASS;
     job = JOB_IDLE;
     lat_reset();  // invalidate deferred lattice safely on any manual Backspace!
-    if (hard_frozen || syntax_locked) { ms_learn_flush_pending(); return KB_PASS; }
+    if (syntax_locked) { ms_learn_flush_pending(); return KB_PASS; }
     if (!known || line_length == 0) { forget(false); return KB_PASS; }
     ms_learn_delete((uint8_t)line[line_length - 1], now);  // v4.1 edit-intent capture
     line_length--;
@@ -2191,7 +2198,7 @@ kb_verdict_t kb_key_backspace(uint32_t now) {
 
 kb_verdict_t kb_key_enter(uint32_t now) {
     (void)now;
-    if (mode == KB_OFF) return KB_PASS;
+    if (mode == KB_OFF || hard_frozen) return KB_PASS;
     syntax_locked = false;  // clean reset on Enter
     retro_pending = false;
     ms_learn_enter();
@@ -2202,7 +2209,7 @@ kb_verdict_t kb_key_enter(uint32_t now) {
 
 kb_verdict_t kb_key_other(uint32_t now) {
     (void)now;
-    if (mode == KB_OFF) return KB_PASS;
+    if (mode == KB_OFF || hard_frozen) return KB_PASS;
     syntax_locked = true;  // Ctrl/Alt/Esc/Tab/arrows: freeze the current line, reset on Enter
     retro_pending = false;
     ms_learn_flush_pending();
@@ -2211,7 +2218,7 @@ kb_verdict_t kb_key_other(uint32_t now) {
 }
 
 void kb_undo_last_fix(const char *orig_text, uint8_t fixed_len) {
-    if (!orig_text || !orig_text[0]) return;
+    if (hard_frozen || !orig_text || !orig_text[0]) return;
     job = JOB_IDLE;
     lat_reset();
     {   // v4.1 learner: penalize the fix, boost the raw word in the dynamic user dictionary

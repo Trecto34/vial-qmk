@@ -1,5 +1,5 @@
-// v4.1 adaptive gaming & input shaping: layer-gated hardware SOCD, frame-accurate combo
-// input buffer, and dwell/APM-adaptive tapping term. Pure C, PC-testable; the QMK glue
+// v4.1 adaptive gaming & input shaping: gaming-gated hardware SOCD, the Fn+G AI-bypass
+// chord, and dwell/APM-adaptive tapping term. Pure C, PC-testable; the QMK glue
 // in ms_qmk.c performs the actual register/unregister/tap calls.
 #pragma once
 #include <stdbool.h>
@@ -21,13 +21,21 @@ typedef struct {
 uint8_t ms_socd_event(socd_state_t *s, socd_mode_t mode, uint8_t idx, bool pressed);
 const char *ms_socd_mode_name(socd_mode_t m);
 
-// ---- Frame-accurate combo input buffer (8 slots, ~8 ms pacing, ~90 ms expiry) ----
-#define COMBO_SLOTS 8
-void ms_combo_push(uint16_t kc, uint32_t now);
-// Poll: returns a keycode that should be tapped at `now`, or 0. Emits at most one per
-// COMBO_GAP_MS and drops entries older than COMBO_EXPIRE_MS.
-uint16_t ms_combo_poll(uint32_t now);
-void ms_combo_clear(void);
+// ---- MO(1)+G AI-bypass chord ----
+typedef enum {
+    MS_AI_COMBO_PASS = 0,
+    MS_AI_COMBO_SWALLOW,
+    MS_AI_COMBO_TOGGLE
+} ms_ai_combo_result_t;
+
+typedef struct {
+    bool fn_held;
+    bool g_active;
+} ms_ai_combo_state_t;
+
+// Track Fn and G independently so Fn may be released before G. TOGGLE means
+// swallow the G press and toggle the AI bypass; SWALLOW means swallow its release.
+ms_ai_combo_result_t ms_ai_combo_event(ms_ai_combo_state_t *s, bool is_fn, bool is_g, bool pressed);
 
 // ---- Dwell- & APM-adaptive tapping term ----
 void ms_dwell_observe(uint32_t dwell_ms);         // feed non-modifier press->release dwell

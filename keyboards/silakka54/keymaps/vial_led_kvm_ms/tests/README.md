@@ -5,7 +5,7 @@
 - `test_v41_suite_data.h` - generated C table: {typed, expected, tier, lang, tag}
 - `test_v41_suite.c`  - PC runner harness (exact engine simulation: 1 kHz kb_work pump,
   70 ms/char typing, lang_auto flipping, Vial-style screen buffer, trailing trigger)
-- `test_v4_pc.c`      - 37-test unit/regression suite (Syntax-Lock, learner, SOCD, etc.)
+- `test_v4_pc.c`      - 41-test unit/regression suite (Syntax-Lock, learner, SOCD, gaming bypass, MO(1)+G chord, etc.)
 - `repack_dicts.py`   - standalone MKW3 Tier-1 repack (day plurals, junk removal)
 - `rebuild_blooms.py` - standalone Tier-2 MKBF rebuild (uint64-exact hash, junk-free)
 
@@ -23,7 +23,7 @@ gcc -O2 -w -I$MS $MS/keyboard.c $MS/gru_v4.c $MS/words.c $MS/lang_auto.c $MS/lea
 ```
 
 Current baseline (v4.2 engine, dropout-free retrain + subject-verb agreement rules):
-T1 91.8% | T2 87.9% | T3 84.1% | T4 69.9% | TOTAL 85.0% (505/594); regression suite 36/37.
+T1 91.8% | T2 87.9% | T3 84.1% | T4 69.9% | TOTAL 85.0% (505/594); regression suite 39/40 (combo-buffer test removed with the dead buffer).
 
 v4.2 measurement log (per-case diff vs v4.1.1 on the re-curated 594 suite):
 - v4.1 baseline: 500/594 (T4 64.1%)

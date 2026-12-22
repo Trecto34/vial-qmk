@@ -1,4 +1,5 @@
 #include "ms_qmk.h"
+#include "debounce.h"
 #include "hardware/watchdog.h"  // v4.2.1: hardware WDT self-heals any Core 0/1 hang
 
 #include <string.h>
@@ -116,6 +117,7 @@ typedef enum {
     EVT_GAME_LOCK,   // v4.1: _GAME layer turned on -> hard-freeze the fixer
     EVT_GAME_UNLOCK,  // v4.1: _GAME layer turned off
     EVT_HOST_MODE,    // v4.1: Vial Raw HID host-mode packet (PROSE/CODE/TERM/GAME/SECRET)
+    EVT_AI_TOGG,      // MO(1)+G: toggle only the manual AI autocorrect bypass
 } ms_evt_kind_t;
 
 // v4.1 host mode packet (1-byte mode pushed over Vial Raw HID by the PC watcher)
@@ -202,6 +204,38 @@ static uint32_t tx_at = 0;
 static tx_op_t tx_cur;
 static uint8_t tx_user_mods = 0;
 
+// QMK skips unchanged reports and marks a report "sent" even when the USB send fails
+// (100 ms timeout) or the KVM drops it. A lost key-up made the work notebook auto-repeat
+// that key, so re-send every settled key state twice: 20 ms and 120 ms after it changed.
+static void report_resend_work(void) {
+    static uint8_t snap[sizeof(report_nkro_t) > sizeof(report_keyboard_t) ? sizeof(report_nkro_t) : sizeof(report_keyboard_t)];
+    static bool snap_nkro = false;
+    static uint8_t left = 0;
+    static uint32_t at = 0;
+    bool nkro = false;
+#ifdef NKRO_ENABLE
+    nkro = host_can_send_nkro() && keymap_config.nkro;
+#endif
+    const void *rep = nkro ? (const void *)nkro_report : (const void *)keyboard_report;
+    size_t len = nkro ? sizeof(report_nkro_t) : sizeof(report_keyboard_t);
+    if (nkro != snap_nkro || memcmp(rep, snap, len) != 0) {
+        memcpy(snap, rep, len);
+        snap_nkro = nkro;
+        left = 2;
+        at = timer_read32();
+        return;
+    }
+    if (!left || timer_elapsed32(at) < (left == 2 ? 20u : 120u)) return;
+    left--;
+#ifdef NKRO_ENABLE
+    if (nkro) {
+        host_nkro_send(nkro_report);
+        return;
+    }
+#endif
+    host_keyboard_send(keyboard_report);
+}
+
 #define TX_SWALLOWED_MAX 16
 typedef struct {
     uint8_t row;
@@ -244,11 +278,14 @@ static void push_evt(ms_evt_kind_t kind, char ch, uint32_t seq, uint32_t now) {
 }
 
 // ---------------------------------------------------------------------------
-// v4.1 Core 0: game layer, host mode packet, SOCD, combo buffer, dwell EMA,
+// v4.1 Core 0: game layer, host mode packet, SOCD, dwell EMA,
 // idle Flash ring persistence for the adaptive learner
 // ---------------------------------------------------------------------------
 static volatile uint8_t host_mode_v = HOST_PROSE;
 static bool game_layer_on = false;
+static volatile bool game_layer_v = false;
+static volatile bool manual_ai_off = false;
+static ms_ai_combo_state_t ai_combo;
 static socd_state_t socd;
 static uint8_t socd_applied = 0;   // logical mask currently registered
 static uint32_t last_keypress_at = 0;
@@ -258,6 +295,45 @@ static bool learn_dirty = false;
 static void socd_apply(uint8_t mask);
 static void ms_ring_init(void);
 static void ms_ring_flush(void);
+
+// Bypass only the autocorrection pipeline. Clocking, matrix scanning, SOCD
+// and adaptive tapping remain untouched while this is true.
+static bool autocorrect_bypassed(void) {
+    return manual_ai_off || game_layer_on || host_mode_v != HOST_PROSE || active_profile == PROF_OFF;
+}
+
+// SOCD runs in both gaming modes: the _GAME layer and the manual Fn+G AI bypass.
+static bool socd_gate(void) { return game_layer_on || manual_ai_off; }
+
+// Gaming mode (_GAME or Fn+G): 0 ms press debounce. Typing keeps the 5 ms filter,
+// because eager debounce gave doubled letters (switch bounce/noise) on the left half.
+bool ms_debounce_fast(matrix_row_t raw[], matrix_row_t cooked[], uint8_t num_rows, bool changed);
+void ms_debounce_fast_init(uint8_t num_rows);
+void ms_debounce_fast_free(void);
+bool ms_debounce_normal(matrix_row_t raw[], matrix_row_t cooked[], uint8_t num_rows, bool changed);
+void ms_debounce_normal_init(uint8_t num_rows);
+void ms_debounce_normal_free(void);
+
+void debounce_init(uint8_t num_rows) {
+    ms_debounce_fast_init(num_rows);
+    ms_debounce_normal_init(num_rows);
+}
+
+void debounce_free(void) {
+    ms_debounce_fast_free();
+    ms_debounce_normal_free();
+}
+
+bool debounce(matrix_row_t raw[], matrix_row_t cooked[], uint8_t num_rows, bool changed) {
+    static bool was_fast = false;
+    bool fast = socd_gate();
+    if (fast != was_fast) {
+        was_fast = fast;
+        changed = true;  // the new algorithm re-checks raw vs cooked at once
+    }
+    return fast ? ms_debounce_fast(raw, cooked, num_rows, changed)
+                : ms_debounce_normal(raw, cooked, num_rows, changed);
+}
 
 static uint8_t socd_idx_of(uint16_t kc) {
     switch (kc) {
@@ -272,13 +348,17 @@ static uint8_t socd_idx_of(uint16_t kc) {
 void ms_qmk_game_layer(bool on) {
     if (on == game_layer_on) return;
     game_layer_on = on;
+    game_layer_v = on;
+    __dmb();
     push_evt(on ? EVT_GAME_LOCK : EVT_GAME_UNLOCK, 0, core0_seq, timer_read32());
-    if (on) ms_combo_clear();
 }
 
-// Public: queue a combo input while the game layer is on (paced ~8 ms, expires ~90 ms)
-void ms_qmk_combo_push(uint16_t kc) {
-    if (game_layer_on) ms_combo_push(kc, timer_read32());
+static void ms_qmk_toggle_ai_bypass(void) {
+    manual_ai_off = !manual_ai_off;
+    __dmb();
+    undo_valid = false;
+    pending_dead = DEAD_NONE;
+    push_evt(EVT_AI_TOGG, 0, core0_seq, timer_read32());
 }
 
 // Vial Raw HID: 1-byte host mode packet [0x5A, mode, 0, ...] from the PC watcher
@@ -398,6 +478,12 @@ static __attribute__((noinline)) void core1_run_stat(void) {
     stat_ready = true;
 }
 
+static void core1_sync_autocorrect_freeze(void) {
+    // Manual toggle, layer and host are independent sources: releasing one must
+    // not re-enable autocorrection while another still requests the bypass.
+    kb_freeze(manual_ai_off || game_layer_v || host_mode_v != HOST_PROSE);
+}
+
 void ms_core1_entry(void) {
     __asm__ volatile("cpsid i" ::: "memory");
     ms_core1_park_until_go();
@@ -422,6 +508,7 @@ void ms_core1_entry(void) {
 
             switch (ev.kind) {
                 case EVT_CHAR:
+                    if (kb_frozen()) break;  // gaming: no language detection, learner, GRU or Viterbi
                     if (active_profile == PROF_AUTO) {
                         kb_lang_t cur = (kb_lang_t)active_lang_v;
                         kb_lang_t want = lang_auto_on_char(ev.ch, ev.now, cur);
@@ -439,15 +526,18 @@ void ms_core1_entry(void) {
                     kb_key_char(ev.ch, ev.now);
                     break;
                 case EVT_BSPC:
+                    if (kb_frozen()) break;
                     lang_auto_backspace();
                     kb_key_backspace(ev.now);
                     break;
                 case EVT_ENTER:
+                    if (kb_frozen()) break;
                     lang_auto_reset();
                     active_fix_seq = ev.seq;
                     kb_key_enter(ev.now);
                     break;
                 case EVT_OTHER:
+                    if (kb_frozen()) break;
                     lang_auto_reset();
                     kb_key_other(ev.now);
                     break;
@@ -472,29 +562,24 @@ void ms_core1_entry(void) {
                     core1_run_stat();
                     break;
                 case EVT_UNDO_FIX:
+                    if (kb_frozen()) break;
                     __dmb();
                     kb_undo_last_fix(undo_mb_orig, undo_mb_fixed_len);
                     break;
                 case EVT_GAME_LOCK:
-                    kb_freeze(true);   // no synthetic Backspaces mid-match, ever
-                    break;
                 case EVT_GAME_UNLOCK:
-                    kb_freeze(false);
+                case EVT_HOST_MODE:
+                case EVT_AI_TOGG:
+                    // Manual Fn+G, CODE / TERM / GAME / SECRET and the physical game
+                    // layer are independent sources; Syntax-Lock covers no-watcher hosts.
+                    core1_sync_autocorrect_freeze();
                     break;
-                case EVT_HOST_MODE: {
-                    // Host watcher governs while connected; on-keyboard Syntax-Lock still
-                    // covers code typed on hosts with no watcher (KVM switch, other PCs).
-                    ms_host_mode_t m = (ms_host_mode_t)host_mode_v;
-                    if (m == HOST_PROSE) kb_freeze(false);
-                    else kb_freeze(true);  // CODE / TERM / GAME / SECRET: autocorrect off
-                    break;
-                }
             }
             core1_flush_outputs(active_fix_seq);
             ms_core1_check_pause();
         }
 
-        if (kb_enabled()) {
+        if (kb_enabled() && !kb_frozen()) {
             kb_work(rp_millis());
             core1_flush_outputs(active_fix_seq);
         }
@@ -768,6 +853,9 @@ void ms_qmk_init(void) {
     memset(&socd, 0, sizeof socd);
     socd_applied = 0;
     game_layer_on = false;
+    game_layer_v = false;
+    manual_ai_off = false;
+    memset(&ai_combo, 0, sizeof ai_combo);
     ms_ring_init();  // v4.1: restore adaptive learner state (user dict, bigrams, motor, tau, SOCD)
     __dmb();
     core1_go = true;
@@ -783,14 +871,35 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
                 uint16_t kc_en, uint16_t kc_pt, uint16_t kc_off, uint16_t kc_socd) {
     if (!is_keyboard_master() || !core1_go) return true;
 
+    // Fn+G toggles the gaming layer and Fn+T toggles the manual AI bypass. T is matched by
+    // matrix position (row 1, col 5 = QWERTY T), so it works on every layer. Keep MS_TOGG too.
+    bool is_t_pos = record->event.key.row == 1 && record->event.key.col == 5;
+    // Fn is MO(1), or MO(7) on the gaming layer (layer 1 is hidden under layer 6 there).
+    ms_ai_combo_result_t combo_result = ms_ai_combo_event(
+        &ai_combo, keycode == MO(1) || keycode == MO(7), keycode == KC_G || keycode == kc_togg || is_t_pos, record->event.pressed);
+    if (combo_result == MS_AI_COMBO_TOGGLE) {
+        // Fn+G toggles only the QWERTY layer (_GAME = 6), which bypasses autocorrect by itself.
+        // It must not share manual_ai_off: with Fn+T already active, Fn+G would not start gaming.
+        if (keycode == KC_G || keycode == kc_togg) {
+            undo_valid = false;
+            pending_dead = DEAD_NONE;
+            layer_invert(6);
+        } else {
+            ms_qmk_toggle_ai_bypass();
+        }
+        return false;  // swallow the G press; its release is swallowed too
+    }
+    if (combo_result == MS_AI_COMBO_SWALLOW) return false;
+
     bool ours = (keycode == kc_togg || keycode == kc_stat ||
                  keycode == kc_en || keycode == kc_pt || keycode == kc_off || keycode == kc_socd);
     uint32_t now = timer_read32();
     last_keypress_at = now;
+    bool ai_off = autocorrect_bypassed();
 
     if (!record->event.pressed) {
         // v4.1 layer-gated hardware SOCD: releases go through the state machine while gaming
-        if (game_layer_on && ms_learn_socd() != SOCD_OFF) {
+        if (socd_gate() && ms_learn_socd() != SOCD_OFF) {
             uint8_t si = socd_idx_of(keycode);
             if (si != 0xFF) {
                 socd_apply(ms_socd_event(&socd, (socd_mode_t)ms_learn_socd(), si, false));
@@ -802,7 +911,7 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         // v4.1 dwell- & APM-adaptive tapping term (skip gaming & modifiers)
         if (dwell && !game_layer_on && !is_modifier_kc(keycode) && !is_layer_kc(keycode) && !ours)
             ms_dwell_observe(dwell);
-        if (was_long && active_profile != PROF_OFF) {
+        if (was_long && !ai_off) {
             pending_dead = DEAD_NONE;
             record_seq(0, false);
             push_evt(EVT_OTHER, 0, core0_seq, now);
@@ -819,7 +928,7 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
 
     // v4.1 layer-gated hardware SOCD: while the _GAME layer is on, A/D/W/S run through the
     // SOCD state machine (OFF / NEUTRAL / LAST_WIN, persisted in the learner Flash ring)
-    if (game_layer_on) {
+    if (socd_gate()) {
         uint8_t si = socd_idx_of(keycode);
         if (si != 0xFF && !IS_QK_MOD_TAP(keycode)) {
             if (ms_learn_socd() == SOCD_OFF) return true;  // pass through untouched
@@ -854,8 +963,10 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
                 tx_swallow_add(record->event.key.row, record->event.key.col);
                 tx_push_op(KC_ENT, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS);
                 undo_valid = false;
-                record_seq(0, false);
-                push_evt(EVT_ENTER, 0, core0_seq, now);
+                if (!ai_off) {
+                    record_seq(0, false);
+                    push_evt(EVT_ENTER, 0, core0_seq, now);
+                }
                 return false;
             }
             uint8_t c = typed_char_abnt2(tkc, shift);
@@ -864,8 +975,10 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
                 tx_swallow_add(record->event.key.row, record->event.key.col);
                 tx_push_abnt2_char(c);
                 undo_valid = false;
-                record_seq((char)c, true);
-                push_evt(EVT_CHAR, (char)c, core0_seq, now);
+                if (!ai_off) {
+                    record_seq((char)c, true);
+                    push_evt(EVT_CHAR, (char)c, core0_seq, now);
+                }
                 return false;
             }
         }
@@ -891,7 +1004,9 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         return false;
     }
 
-    if (active_profile == PROF_OFF) return true;
+    // Gaming/host freeze: pass the key straight to QMK. The SOCD paths
+    // above and ms_qmk_work() below remain fully active.
+    if (ai_off) return true;
 
     uint16_t kc = keycode;
     if (IS_QK_MOD_TAP(kc) || IS_QK_LAYER_TAP(kc)) {
@@ -997,6 +1112,7 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
 }
 
 static void emit_fix(const ms_fix_msg_t *msg) {
+    if (autocorrect_bypassed()) return;     // never replay a correction into a game
     if (pending_dead != DEAD_NONE) return;  // don't interfere mid dead-key composition
     uint32_t delta = core0_seq - msg->fix_seq;
     if (delta > MAX_TAIL_CHARS) return;
@@ -1146,23 +1262,28 @@ static void ms_ring_flush(void) {
     ring_cursor = (uint16_t)((ring_cursor + 1) % MS_RING_PAGES);
 }
 
-void ms_qmk_work(void) {
-    if (!is_keyboard_master() || !core1_go) return;
-
-    // v4.2.1: pet the hardware watchdog only while Core 1's heartbeat advances.
+// v4.2.1: pet the hardware watchdog only while Core 1's heartbeat advances.
+static void ms_wdt_pet(void) {
     static uint32_t wdt_last_hb = 0;
     if (core1_hb != wdt_last_hb) {
         wdt_last_hb = core1_hb;
         watchdog_update();
     }
+}
+
+// QMK's USB-suspend loop skips housekeeping; without this, a KVM switch or host sleep
+// longer than 4 s rebooted the keyboard.
+void suspend_power_down_user(void) {
+    if (is_keyboard_master() && core1_go) ms_wdt_pet();
+}
+
+void ms_qmk_work(void) {
+    if (!is_keyboard_master() || !core1_go) return;
+
+    ms_wdt_pet();
 
     tx_work();
-
-    // v4.1: frame-accurate combo buffer (paced ~8 ms, expires ~90 ms)
-    if (game_layer_on) {
-        uint16_t kc = ms_combo_poll(timer_read32());
-        if (kc) { tx_begin_if_needed(); tx_push_op(kc, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS); tx_work(); }
-    }
+    report_resend_work();
 
     // v4.1: flush the adaptive learner to the Flash ring only after ~50 s idle
     if (last_keypress_at && timer_elapsed32(last_keypress_at) > MS_IDLE_FLUSH_MS && !kb_fixing()) {
@@ -1216,4 +1337,8 @@ void ms_qmk_work(void) {
 
 bool ms_qmk_is_pt_active(void) {
     return active_profile != PROF_OFF && active_lang_v == KB_LANG_PT;
+}
+
+bool ms_qmk_is_ai_bypassed(void) {
+    return autocorrect_bypassed();
 }

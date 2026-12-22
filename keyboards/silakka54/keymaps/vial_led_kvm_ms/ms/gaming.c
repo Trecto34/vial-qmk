@@ -45,43 +45,23 @@ const char *ms_socd_mode_name(socd_mode_t m) {
 }
 
 // ---------------------------------------------------------------------------
-// Combo input buffer
+// MO(1)+G AI-bypass chord
 // ---------------------------------------------------------------------------
-#define COMBO_GAP_MS 8
-#define COMBO_EXPIRE_MS 90
-
-typedef struct {
-    uint16_t kc;
-    uint32_t at;
-} combo_slot_t;
-
-static combo_slot_t combo_q[COMBO_SLOTS];
-static uint8_t combo_head = 0, combo_count = 0;
-static uint32_t combo_last_tap = 0;
-
-void ms_combo_clear(void) { combo_head = combo_count = 0; }
-
-void ms_combo_push(uint16_t kc, uint32_t now) {
-    if (combo_count >= COMBO_SLOTS) return;  // drop when full: never stall the game loop
-    combo_slot_t *s = &combo_q[(uint8_t)((combo_head + combo_count) & (COMBO_SLOTS - 1))];
-    s->kc = kc;
-    s->at = now;
-    combo_count++;
-}
-
-uint16_t ms_combo_poll(uint32_t now) {
-    // Expire stale entries (older than 90 ms) from the head
-    while (combo_count > 0 && now - combo_q[combo_head].at > COMBO_EXPIRE_MS) {
-        combo_head = (uint8_t)((combo_head + 1) & (COMBO_SLOTS - 1));
-        combo_count--;
+ms_ai_combo_result_t ms_ai_combo_event(ms_ai_combo_state_t *s, bool is_fn, bool is_g, bool pressed) {
+    if (is_fn) {
+        s->fn_held = pressed;
+        return MS_AI_COMBO_PASS;
     }
-    if (combo_count == 0) return 0;
-    if (combo_last_tap && now - combo_last_tap < COMBO_GAP_MS) return 0;
-    combo_last_tap = now;
-    uint16_t kc = combo_q[combo_head].kc;
-    combo_head = (uint8_t)((combo_head + 1) & (COMBO_SLOTS - 1));
-    combo_count--;
-    return kc;
+    if (!is_g) return MS_AI_COMBO_PASS;
+
+    if (pressed) {
+        s->g_active = s->fn_held;
+        return s->g_active ? MS_AI_COMBO_TOGGLE : MS_AI_COMBO_PASS;
+    }
+    if (!s->g_active) return MS_AI_COMBO_PASS;
+
+    s->g_active = false;
+    return MS_AI_COMBO_SWALLOW;
 }
 
 // ---------------------------------------------------------------------------
