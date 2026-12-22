@@ -8,7 +8,9 @@
         {"name": "MS\nEN", "title": "makes-sense: switch to English S1", "shortName": "MSEN"},
         {"name": "MS\nPT", "title": "makes-sense: switch to Brazilian Portuguese S1", "shortName": "MSPT"},
         {"name": "MS\nOff", "title": "makes-sense: turn off", "shortName": "MSOff"},
-        {"name": "MS\nSOCD", "title": "game layer SOCD: cycle off / neutral / last-win", "shortName": "MSocd"}
+        {"name": "MS\nSOCD", "title": "game layer SOCD: cycle off / neutral / last-win", "shortName": "MSocd"},
+        {"name": "ção", "title": "Type the ending ção", "shortName": "ção"},
+        {"name": "ções", "title": "Type the ending ções", "shortName": "ções"}
     ],
     "matrix": {
         "rows": 10,

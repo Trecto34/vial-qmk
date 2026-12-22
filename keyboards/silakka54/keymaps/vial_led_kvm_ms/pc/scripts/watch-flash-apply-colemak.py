@@ -92,8 +92,8 @@ def apply_layout(dev):
                 xfer(struct.pack("<BBBBHHHHH", 0xFE, 0x0D, 0x02, i, *td))
 
         for i, cb in enumerate(dump["combo_raw"]):
-            if any(cb):
-                xfer(struct.pack("<BBBBHHHHH", 0xFE, 0x0D, 0x04, i, *cb))
+            # Write empty slots too: only Enthium has combos
+            xfer(struct.pack("<BBBBHHHHH", 0xFE, 0x0D, 0x04, i, *cb))
 
         for i, ko in enumerate(dump["key_override_raw"]):
             # Write empty slots too: the layouts use a different number of overrides
@@ -119,8 +119,10 @@ def apply_layout(dev):
 
         bad = sum(get_kc(l, r, c) != kc for l, layer in enumerate(dump["layout_raw"])
                   for r, row in enumerate(layer) for c, kc in enumerate(row))
+        bad += sum(xfer(bytes([0xFE, 0x0D, 0x03, i]))[1:11] != struct.pack("<5H", *cb)
+                   for i, cb in enumerate(dump["combo_raw"]))
         ok = bad == 0
-        print(f"{'VERIFIED' if ok else 'MISMATCH'} {name} on {dev}: {bad} wrong keys", flush=True)
+        print(f"{'VERIFIED' if ok else 'MISMATCH'} {name} on {dev}: {bad} wrong keys or combos", flush=True)
         return ok
     finally:
         os.close(fd)

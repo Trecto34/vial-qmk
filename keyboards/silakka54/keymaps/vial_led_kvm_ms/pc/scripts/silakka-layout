@@ -33,11 +33,22 @@ def bad_overrides():
     return out
 
 
+def bad_combos():
+    out = []
+    for i, cb in enumerate(want["combo_raw"]):
+        raw = struct.pack("<5H", *cb)
+        if xfer(bytes([0xFE, 0x0D, 3, i]))[1:11] != raw:
+            out.append((i, raw))
+    return out
+
+
 for l, r, c, kc in bad_keys():
     xfer(struct.pack(">BBBBH", 5, l, r, c, kc))
 for i, raw in bad_overrides():
     xfer(bytes([0xFE, 0x0D, 6, i]) + raw)
-left = len(bad_keys()) + len(bad_overrides())
+for i, raw in bad_combos():
+    xfer(bytes([0xFE, 0x0D, 4, i]) + raw)
+left = len(bad_keys()) + len(bad_overrides()) + len(bad_combos())
 os.close(fd)
 if left:
     sys.exit(f"{left} entries did not verify. Run the command again.")

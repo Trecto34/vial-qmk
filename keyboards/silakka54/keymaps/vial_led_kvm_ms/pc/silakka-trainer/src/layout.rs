@@ -156,7 +156,10 @@ impl Layout {
         }
         let raw: Raw = serde_json::from_str(&text).map_err(|e| format!("the layout file {path} is damaged: {e}"))?;
         let ctrl = raw.key_override_raw.iter().filter(|k| k.trigger != 0).map(|k| (k.replacement, k.trigger)).collect();
-        let keys = raw.layout_raw;
+        let mut keys = raw.layout_raw;
+        for kc in keys.iter_mut().flatten().flatten() {
+            *kc = match *kc { 0x52A1 => 0xE0, 0x52A2 => 0xE1, kc => kc }; // one-shot Ctrl and Shift
+        }
         if keys.len() < 5 || keys.iter().any(|l| l.len() < 10 || l.iter().any(|r| r.len() < 6)) {
             return Err(format!("the layout file {path} has the wrong size"));
         }

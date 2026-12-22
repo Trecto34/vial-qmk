@@ -248,6 +248,8 @@ enum kvm_keycodes {
     MS_PT,                // explicitly select Brazilian Portuguese S1
     MS_OFF,               // explicitly turn makes-sense off
     MS_SOCD,              // cycle layer-gated SOCD: off -> neutral -> last-win
+    MS_CAO,               // type "ção"
+    MS_COES,              // type "ções"
 };
 
 #ifndef KVM_TAP_DELAY_MS
@@ -265,6 +267,11 @@ static void kvm_switch_to(uint8_t channel) {
     kvm_channel = channel;
 }
 
+// Combos work only on the base layer: games and the other layers get no combo delay.
+bool combo_should_trigger(uint16_t combo_index, combo_t *combo, uint16_t keycode, keyrecord_t *record) {
+    return get_highest_layer(layer_state) == _BASE;
+}
+
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     if (keycode == KVM_TOGGLE || keycode == KVM_CH1 || keycode == KVM_CH2) {
         if (record->event.pressed) {
@@ -272,6 +279,10 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
                         : keycode == KVM_CH1    ? 1
                                                 : 2);
         }
+        return false;
+    }
+    if (keycode == MS_CAO || keycode == MS_COES) {
+        if (record->event.pressed) ms_qmk_type_ending(keycode == MS_COES);
         return false;
     }
     return ms_qmk_key(keycode, record, MS_TOGG, MS_STAT, MS_EN, MS_PT, MS_OFF, MS_SOCD);

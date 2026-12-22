@@ -11,6 +11,8 @@ void ms_qmk_init(void);
 //   kc_stat: print active language + 64-step RP2040 GRU benchmark
 //   kc_en / kc_pt / kc_off: explicit non-cycling mode switches
 //   kc_socd: cycle layer-gated SOCD (off -> neutral -> last-win -> off)
+// Types "ção", or "ções" if plural.
+void ms_qmk_type_ending(bool plural);
 bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
                 uint16_t kc_togg, uint16_t kc_stat,
                 uint16_t kc_en, uint16_t kc_pt, uint16_t kc_off, uint16_t kc_socd);

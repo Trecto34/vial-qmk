@@ -203,6 +203,7 @@ static bool tx_active = false;
 static uint32_t tx_at = 0;
 static tx_op_t tx_cur;
 static uint8_t tx_user_mods = 0;
+static uint8_t tx_user_oneshot = 0;  // one-shot Shift/Ctrl of the user, kept away from the replay
 
 // QMK skips unchanged reports and marks a report "sent" even when the USB send fails
 // (100 ms timeout) or the KVM drops it. A lost key-up made the work notebook auto-repeat
@@ -726,6 +727,8 @@ static void tx_push_abnt2_text(const char *s) {
 static void tx_begin_if_needed(void) {
     if (tx_active) return;
     tx_user_mods = get_mods();
+    tx_user_oneshot = get_oneshot_mods();
+    clear_oneshot_mods();
     clear_mods();
     clear_weak_mods();
     send_keyboard_report();
@@ -764,6 +767,8 @@ static void tx_work(void) {
     tx_active = false;
     tx_state = TX_IDLE;
     set_mods(tx_user_mods);
+    if (tx_user_oneshot) set_oneshot_mods(tx_user_oneshot);
+    tx_user_oneshot = 0;
     clear_weak_mods();
     send_keyboard_report();
 }
@@ -919,6 +924,8 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         if (tx_swallow_remove(record->event.key.row, record->event.key.col)) {
             return false;
         }
+        // A held one-shot mod: restore it first, so that QMK can release it (else it stays down).
+        if (tx_active && IS_QK_ONE_SHOT_MOD(keycode)) tx_flush_sync();
         if (tx_active && is_plain_mod_kc(keycode)) {
             tx_user_mods &= (uint8_t)~MOD_BIT(keycode);
             return false;
@@ -957,7 +964,7 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         bool shift = (tx_user_mods & MOD_MASK_SHIFT) != 0;
         bool other_mods = (tx_user_mods & ~MOD_MASK_SHIFT) != 0;
 
-        if (!ours && !other_mods && !caps_on && pending_dead == DEAD_NONE && tx_free_slots() >= 4) {
+        if (!ours && !other_mods && !tx_user_oneshot && !caps_on && pending_dead == DEAD_NONE && tx_free_slots() >= 4) {
             if (tkc == KC_ENT) {
                 held_press(record->event.key.row, record->event.key.col, now);
                 tx_swallow_add(record->event.key.row, record->event.key.col);
@@ -1109,6 +1116,40 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         }
     }
     return true;
+}
+
+// Types a word ending ("ção") for one key, and tells the autocorrect about each character.
+void ms_qmk_type_ending(bool plural) {
+    static const uint8_t ENDING[2][5] = {{MS_CH_C_CED, MS_CH_A_TILDE, 'o'}, {MS_CH_C_CED, MS_CH_O_TILDE, 'e', 's'}};
+    if (!core1_go) return;
+    tx_flush_sync();
+    uint8_t mods = get_mods() | get_oneshot_mods();
+    if (mods & ~MOD_MASK_SHIFT) return;
+    bool upper = (mods & MOD_MASK_SHIFT) != 0;
+#ifdef CAPS_WORD_ENABLE
+    upper = upper || is_caps_word_on();
+#endif
+    bool caps = host_keyboard_led_state().caps_lock;
+    uint32_t now = timer_read32();
+    last_keypress_at = now;
+    undo_valid = false;
+    pending_dead = DEAD_NONE;
+    clear_oneshot_mods();
+    tx_begin_if_needed();
+    for (const uint8_t *p = ENDING[plural]; *p; p++) {
+        uint8_t c = *p;
+        if (upper) c = ms_is_accent_lower(c) ? (uint8_t)(c + MS_CH_UPPER_BIT) : (uint8_t)(c - 'a' + 'A');
+        tx_push_abnt2_char(c);
+        if (!caps && !autocorrect_bypassed()) {
+            record_seq((char)c, true);
+            push_evt(EVT_CHAR, (char)c, core0_seq, now);
+        }
+    }
+    if (caps && !autocorrect_bypassed()) {
+        record_seq(0, false);
+        push_evt(EVT_OTHER, 0, core0_seq, now);
+    }
+    tx_work();
 }
 
 static void emit_fix(const ms_fix_msg_t *msg) {
