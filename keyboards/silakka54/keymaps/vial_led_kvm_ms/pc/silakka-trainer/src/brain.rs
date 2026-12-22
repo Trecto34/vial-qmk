@@ -100,7 +100,7 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         State {
-            goal: 25.0, lang: "both".into(), hints: "auto".into(), last: "guided".into(), mouse_best: None,
+            goal: 25.0, lang: "both".into(), hints: "always".into(), last: "guided".into(), mouse_best: None,
             courses: BTreeMap::new(), pairs: BTreeMap::new(), confused: BTreeMap::new(), again: BTreeMap::new(),
             turn: 0, side_turns: BTreeMap::new(),
         }

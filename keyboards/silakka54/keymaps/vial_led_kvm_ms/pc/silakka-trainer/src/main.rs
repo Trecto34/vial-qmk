@@ -48,6 +48,7 @@ struct App {
     mods: ModifiersState,
     t0: Instant,
     shown: Instant, // when the current key was shown
+    drawn: Instant, // when the window was last drawn
     win: Option<(Rc<Window>, softbuffer::Surface<Rc<Window>, Rc<Window>>)>,
 }
 
@@ -74,7 +75,7 @@ impl App {
         let mut a = App {
             layout, b, file, fonts: Rc::new(Fonts::new()), tab, lesson: None, note: String::new(), active: 0.0, next_break: BREAK, reset_armed: false,
             mouse: Mouse { dots: 0, at: (0.5, 0.5), t0: None, done: None }, hits: vec![], pointer: (0.0, 0.0),
-            mods: ModifiersState::empty(), t0: Instant::now(), shown: Instant::now(), win: None,
+            mods: ModifiersState::empty(), t0: Instant::now(), shown: Instant::now(), drawn: Instant::now(), win: None,
         };
         a.start();
         a.note = note;
@@ -130,7 +131,7 @@ impl App {
                 self.save();
             }
             Act::Hints => {
-                self.b.st.hints = match self.b.st.hints.as_str() { "auto" => "always", "always" => "never", _ => "auto" }.into();
+                self.b.st.hints = match self.b.st.hints.as_str() { "always" => "late", "late" => "never", _ => "always" }.into();
                 self.save();
             }
             Act::New => self.start(),
@@ -281,6 +282,7 @@ impl App {
         let fonts = self.fonts.clone();
         let mut c = Canvas { px, w, h, s, ox, fonts: &fonts };
         c.clear();
+        self.drawn = Instant::now();
         self.hits.clear();
         let mut x = c.text(0.0, 36.0, "Silakka ", 17.0, true, TEXT);
         x += c.text(x, 36.0, "Trainer", 17.0, true, RED) + 18.0;
@@ -413,7 +415,7 @@ impl App {
                 let place = if h.layer > 0 && !base.is_empty() { format!("the {base} key, {}", finger(go)) } else { finger(go) };
                 c.text(x, y + 19.0, &place, 14.0, false, DIM);
             }
-        } else if self.note.is_empty() && self.b.st.hints == "auto" {
+        } else if self.note.is_empty() && self.b.st.hints == "late" {
             c.text(0.0, y + 18.0, "Try to remember. The hint comes if you wait or make an error.", 14.5, false, FAINT);
         }
         y += 46.0;
@@ -428,8 +430,8 @@ impl App {
         self.button(c, x, y, 32.0, "+", false, Act::Goal(5.0));
         x += 48.0;
         let lang = match self.b.st.lang.as_str() { "en" => "Words: English", "pt" => "Words: Portuguese", _ => "Words: both" };
-        let hints = format!("Hints: {}", self.b.st.hints);
-        for (t, a) in [(lang, Act::Lang), (hints.as_str(), Act::Hints), ("New lesson (Tab)", Act::New),
+        let hints = match self.b.st.hints.as_str() { "late" => "Hints: after a wait", "never" => "Hints: off", _ => "Hints: always" };
+        for (t, a) in [(lang, Act::Lang), (hints, Act::Hints), ("New lesson (Tab)", Act::New),
             (if self.reset_armed { "Click again to delete" } else { "Reset course" }, Act::Reset)] {
             let w = c.width(t, 15.0, true) + 22.0;
             self.button(c, x, y, w, t, a == Act::Reset && self.reset_armed, a);
@@ -437,14 +439,14 @@ impl App {
         }
     }
 
-    /// Show the next key? "auto": for new keys, after an error, and when the user hesitates.
+    /// Show the next key? "late": only for new keys, after an error, and when the user hesitates.
     fn lesson_hint(&self, l: &Lesson) -> bool {
         let t = l.toks.get(l.i);
         let new = t.and_then(|t| t.item.as_ref()).is_some_and(|i| self.b.st.courses[l.id].skills.get(i).is_none_or(|s| s.is_new()));
         match self.b.st.hints.as_str() {
-            "always" => true,
+            "late" => l.miss || l.dead || new || self.shown.elapsed().as_secs_f64() > HESITATE,
             "never" => false,
-            _ => l.miss || l.dead || new || self.shown.elapsed().as_secs_f64() > HESITATE,
+            _ => true,
         }
     }
 
@@ -671,17 +673,14 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        // Draw one more time when the hint is due; then sleep until the next event.
+        // Draw one more time when the late hint is due; then sleep until the next event.
         let due = self.shown + Duration::from_secs_f64(HESITATE + 0.02);
-        if self.lesson.is_some() && self.b.st.hints == "auto" && Instant::now() < due {
-            el.set_control_flow(ControlFlow::WaitUntil(due));
-        } else {
-            el.set_control_flow(ControlFlow::Wait);
+        let waiting = self.lesson.is_some() && self.b.st.hints == "late" && self.drawn < due;
+        if waiting && Instant::now() < due {
+            return el.set_control_flow(ControlFlow::WaitUntil(due));
         }
-    }
-
-    fn new_events(&mut self, _: &ActiveEventLoop, cause: winit::event::StartCause) {
-        if let (winit::event::StartCause::ResumeTimeReached { .. }, Some((w, _))) = (cause, &self.win) {
+        el.set_control_flow(ControlFlow::Wait);
+        if let (true, Some((w, _))) = (waiting, &self.win) {
             w.request_redraw();
         }
     }
@@ -730,6 +729,31 @@ mod tests {
                     }
                 }
             }
+            let _ = std::fs::remove_dir_all(a.file.parent().unwrap());
+        }
+    }
+
+    /// Each key of each course, with the space, has a highlight from the first moment.
+    #[test]
+    fn the_next_key_is_always_highlighted() {
+        for name in ["enthium", "colemak"] {
+            let mut a = app(name, &format!("hint-{name}"));
+            for i in (0..TABS.len()).filter(|i| !["mouse", "keys"].contains(&TABS[*i].0)) {
+                a.open_tab(i);
+                for _ in 0..3 {
+                    let n = a.lesson.as_ref().unwrap().toks.len();
+                    for k in 0..n {
+                        let l = a.lesson.as_ref().unwrap();
+                        assert!(a.lesson_hint(l), "{name} {}: no highlight on {:?}", TABS[i].1, l.toks[k].show);
+                        assert!(l.hint(&a.layout).unwrap().go.is_some_and(|p| a.layout.order.contains(&p)));
+                        a.right();
+                    }
+                }
+            }
+            a.act(Act::Hints);
+            a.start();
+            a.shown = Instant::now() - Duration::from_secs(2);
+            assert!(a.b.st.hints == "late" && a.lesson_hint(a.lesson.as_ref().unwrap()));
             let _ = std::fs::remove_dir_all(a.file.parent().unwrap());
         }
     }

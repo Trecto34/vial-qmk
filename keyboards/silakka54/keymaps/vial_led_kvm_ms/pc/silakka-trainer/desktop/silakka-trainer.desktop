@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Silakka Trainer
+GenericName=Typing Trainer
+Comment=Learn the keyboard layout and its layers
+Exec=silakka-trainer
+Icon=silakka-trainer
+StartupWMClass=silakka-trainer
+Categories=Education;
+Keywords=keyboard;typing;keybr;enthium;colemak;layout;teclado;digitar;

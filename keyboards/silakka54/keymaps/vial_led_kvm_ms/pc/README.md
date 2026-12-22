@@ -15,6 +15,8 @@ and the active layout name (`KEYBOARD = "enthium"`) from `~/.config/hypr/config/
     cargo test --release
     cargo build --release
     install -m755 target/release/silakka-{trainer,panel} ~/.local/bin/
+    install -Dm644 desktop/silakka-trainer.desktop -t ~/.local/share/applications/
+    install -Dm644 desktop/silakka-trainer.svg -t ~/.local/share/icons/hicolor/scalable/apps/
 
 Word counts (`assets/en.txt`, `assets/pt.txt`) come from public text sets, English from OASST2.
 The font is Space Grotesk, SIL Open Font License (`assets/OFL.txt`).
