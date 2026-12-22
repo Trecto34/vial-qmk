@@ -181,6 +181,8 @@ pub struct Lesson {
     pub last: Option<f64>, // seconds
     pub time: f64,         // active seconds
     strokes: usize,
+    after: Vec<char>, // what the user typed since the error on the current key
+    untimed: bool,    // the next presses were typed already: they have no time of their own
     word: String,
     word_bad: bool,
 }
@@ -214,7 +216,7 @@ impl Lesson {
                 }
             }
         }
-        Lesson { id, focus, toks, keys, i: 0, dead: false, miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, word: String::new(), word_bad: false }
+        Lesson { id, focus, toks, keys, i: 0, dead: false, miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, after: vec![], untimed: false, word: String::new(), word_bad: false }
     }
 
     pub fn layer(&self) -> usize {
@@ -234,7 +236,7 @@ impl Lesson {
         let n = if let Want::Char(_, s) = &t.want { s.len() } else { 1 };
         let gap = self.last.map(|l| (now - l).max(0.0));
         // The first key, a key after an error, and a long pause do not tell the real speed.
-        let ms = gap.filter(|g| !self.miss && *g < 6.0).map(|g| g * 1000.0 / n as f64);
+        let ms = gap.filter(|g| !self.miss && !self.untimed && *g < 6.0).map(|g| g * 1000.0 / n as f64);
         let ch = if let Want::Char(c, _) = t.want { Some(c) } else { None };
         if !self.miss {
             b.press(self.id, Press { item: t.item.as_deref(), prev: self.prev_letter(), ch, ms, ok: true });
@@ -259,6 +261,36 @@ impl Lesson {
         self.i += 1;
         self.miss = false;
         self.dead = false;
+        self.after.clear();
+    }
+
+    /// One typed character. An error stops the lesson at that key, but when the next keys show that
+    /// the user typed on, the lesson follows: one slip must not become many errors.
+    pub fn typed(&mut self, b: &mut Brain, got: char, now: f64) {
+        let ch = |i: usize| self.toks.get(i).and_then(|t| if let Want::Char(c, _) = t.want { Some(c) } else { None });
+        let Some(want) = ch(self.i) else { return };
+        if self.miss {
+            self.after.push(got);
+            let next = |n: usize| (1..=n).map(|k| ch(self.i + k)).collect::<Option<Vec<char>>>();
+            let wrong_key = self.after.len() == 3 && next(2).is_some_and(|n| self.after[1..] == n[..]);
+            let left_out = self.after.len() == 3 && next(3).is_some_and(|n| self.after == n);
+            if wrong_key || left_out {
+                self.untimed = true;
+                for _ in 0..if left_out { 4 } else { 3 } {
+                    self.right(b, now);
+                }
+                self.untimed = false;
+                return;
+            }
+        }
+        if got == want {
+            self.right(b, now);
+        } else {
+            if !self.miss {
+                self.after.push(got);
+            }
+            self.wrong(b, Some(got));
+        }
     }
 
     pub fn wrong(&mut self, b: &mut Brain, got: Option<char>) {
@@ -280,6 +312,7 @@ impl Lesson {
         if self.time > 0.0 { self.strokes as f64 / 5.0 / (self.time / 60.0) } else { 0.0 }
     }
 
+    /// Part of the keys that were right at the first press.
     pub fn acc(&self) -> f64 {
         let n = self.i + self.miss as usize;
         if n == 0 { 1.0 } else { 1.0 - self.bad.len() as f64 / n as f64 }

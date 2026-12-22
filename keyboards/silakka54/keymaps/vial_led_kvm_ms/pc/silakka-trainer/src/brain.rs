@@ -15,15 +15,19 @@ pub struct Skill {
     n: f64,          // practice that still counts: errors and long gaps make it smaller
     m: f64,          // mean of ln(milliseconds): one slow press cannot spoil it
     v: f64,          // variance of ln(milliseconds)
-    pub acc: f64,    // recent accuracy
+    acc: f64,        // recent accuracy for the teacher; it starts low, so a new key must prove itself
     days: f64,       // memory strength: after this many days, recall is 37%
     at: f64,         // time of the last press, seconds
+    #[serde(default)]
+    recent: u64, // the last presses, newest in bit 0: 1 = correct
+    #[serde(default)]
+    tries: u32,
     pub passed: bool, // it reached the goal once; it stays open for new keys until accuracy falls
 }
 
 impl Default for Skill {
     fn default() -> Self {
-        Skill { n: 0.0, m: 1300f64.ln(), v: 0.25, acc: 0.85, days: 1.0, at: 0.0, passed: false }
+        Skill { n: 0.0, m: 1300f64.ln(), v: 0.25, acc: 0.85, days: 1.0, at: 0.0, recent: 0, tries: 0, passed: false }
     }
 }
 
@@ -42,6 +46,11 @@ impl Skill {
     pub fn seen(&self) -> bool {
         self.n >= 1.0
     }
+    /// Real accuracy of the last 50 presses, for the user.
+    pub fn correct(&self) -> f64 {
+        let n = self.tries.min(50);
+        if n == 0 { self.acc } else { (self.recent & ((1 << n) - 1)).count_ones() as f64 / n as f64 }
+    }
     pub fn is_new(&self) -> bool {
         self.n < 8.0
     }
@@ -54,6 +63,8 @@ impl Skill {
             self.n *= 0.5 + 0.5 * r;
         }
         self.at = now;
+        self.recent = self.recent << 1 | ok as u64;
+        self.tries += 1;
         self.acc += 0.06 * (ok as u8 as f64 - self.acc);
         if !ok {
             self.n *= 0.9;
@@ -625,7 +636,7 @@ pub mod tests {
         for i in 0..30 {
             s.press(Some(300.0), true, 1000.0 + i as f64);
         }
-        assert!(s.ms() < 480.0 && s.acc > MIN_ACC);
+        assert!(s.ms() < 480.0 && s.acc > MIN_ACC && s.correct() == 1.0);
         let day2 = 1030.0 + DAY;
         assert!(s.recall(day2) < 0.5);
         let (days, n) = (s.days, s.n);
@@ -633,6 +644,7 @@ pub mod tests {
         assert!(s.days > 2.0 * days && s.n < n, "a pass after a night makes the memory stronger");
         let before = s.gain(240.0, day2);
         s.press(None, false, day2 + 1.0);
+        assert_eq!(s.correct(), 31.0 / 32.0);
         assert!(s.gain(240.0, day2 + 1.0) > before, "an error makes the key more important");
     }
 

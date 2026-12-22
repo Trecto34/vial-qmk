@@ -163,7 +163,12 @@ impl App {
         let now = self.t0.elapsed().as_secs_f64();
         let Some(l) = self.lesson.as_mut() else { return };
         l.right(&mut self.b, now);
+        self.after_press();
+    }
+
+    fn after_press(&mut self) {
         self.shown = Instant::now();
+        let Some(l) = self.lesson.as_ref() else { return };
         if !l.done() {
             return;
         }
@@ -185,17 +190,22 @@ impl App {
         self.save();
     }
 
-    fn wrong(&mut self, got: Option<char>) {
+    fn wrong(&mut self) {
         self.b.now = unix();
         if let Some(l) = self.lesson.as_mut() {
-            l.wrong(&mut self.b, got);
+            l.wrong(&mut self.b, None);
         }
     }
 
     fn typed(&mut self, c: char) {
-        let Some(t) = self.lesson.as_ref().and_then(|l| l.toks.get(l.i)) else { return };
-        if let Want::Char(w, _) = t.want {
-            if w == c { self.right() } else { self.wrong(Some(c)) }
+        self.b.now = unix();
+        let now = self.t0.elapsed().as_secs_f64();
+        let Some(l) = self.lesson.as_mut() else { return };
+        let before = l.i;
+        l.typed(&mut self.b, c, now);
+        if l.i > before {
+            self.note.clear();
+            self.after_press();
         }
     }
 
@@ -237,7 +247,7 @@ impl App {
             } else if right {
                 self.right();
             } else {
-                self.wrong(None);
+                self.wrong();
             }
             return;
         }
@@ -248,7 +258,7 @@ impl App {
             Key::Named(NamedKey::Backspace) => {
                 self.note = format!("You do not need Backspace here. If you did not press it, autocorrect is on: {} to turn it off.", self.auto_key());
             }
-            Key::Named(NamedKey::Enter) => self.wrong(None),
+            Key::Named(NamedKey::Enter) => self.wrong(),
             Key::Dead(_) => {
                 // Accent keys of the br layout, found by their place on the keyboard.
                 let got = match (code, shift) {
@@ -361,8 +371,8 @@ impl App {
         let dash = |v: Option<f64>| v.map_or("–".to_string(), |v| format!("{v:.0}"));
         let mut x = 0.0;
         for (v, n) in [
-            (dash((l.i > 5).then(|| l.wpm())), "WPM now".to_string()), (format!("{:.0}%", l.acc() * 100.0), "accuracy".into()),
-            (dash(p.hist.last().map(|h| h.0)), "last".into()), (dash((best > 0.0).then_some(best)), "best".into()),
+            (dash((l.i > 5).then(|| l.wpm())), "WPM now".to_string()), (if l.i > 5 { format!("{:.0}%", l.acc() * 100.0) } else { "–".into() }, "correct now".into()),
+            (p.hist.last().map_or("–".into(), |h| format!("{:.0} · {:.0}%", h.0, h.1 * 100.0)), "last lesson".into()), (dash((best > 0.0).then_some(best)), "best".into()),
             (format!("{}", p.hist.len()), "lessons".into()), (format!("{:.0}", (self.active + l.time) / 60.0), "minutes".into()),
         ] {
             x += c.text(x, y + 16.0, &v, 22.0, true, TEXT) + 5.0;
@@ -380,7 +390,7 @@ impl App {
         // Why this lesson.
         let mut why = if l.focus == "mix" { String::new() } else {
             let sk = p.skills.get(&l.focus).filter(|s| s.seen());
-            let how = sk.map_or("new".to_string(), |s| format!("{:.0} WPM, {:.0}% correct, goal {:.0} WPM", 12000.0 / s.ms(), s.acc * 100.0, 12000.0 / self.b.target(l.id, &l.focus)));
+            let how = sk.map_or("new".to_string(), |s| format!("{:.0} WPM, {:.0}% correct, goal {:.0} WPM", 12000.0 / s.ms(), s.correct() * 100.0, 12000.0 / self.b.target(l.id, &l.focus)));
             format!("Focus: {} ({how})", show_item(&l.focus))
         };
         if self.tab == 0 {
@@ -771,6 +781,27 @@ mod tests {
         std::fs::write(&a.file, "{broken").unwrap();
         let b = app("enthium", "save");
         assert!(b.note.contains("damaged") && a.file.with_extension("damaged.json").exists());
+        let _ = std::fs::remove_dir_all(a.file.parent().unwrap());
+    }
+
+    /// One slip is one error, also when the user does not stop at it.
+    #[test]
+    fn one_slip_counts_one_time() {
+        let mut a = app("enthium", "slip");
+        a.open_tab(1);
+        // (what the user types for "teatro rota ", errors that are right)
+        for (typed, errors) in [
+            ("teatro rota ", 0), ("heatro rota ", 1), ("teatro hota ", 1), ("tatro rota ", 1), ("teatro ota ", 1),
+            ("hteatro rota ", 1), ("heteatro rota ", 1), ("eeteatro rota ", 1), ("teatro rotxa ", 1),
+        ] {
+            a.start();
+            let l = a.lesson.as_mut().unwrap();
+            l.toks = "teatro rota sorte".chars().map(|c| lesson::Tok { show: c.into(), item: None, want: Want::Char(c, a.layout.strokes(c, false).unwrap()) }).collect();
+            typed.chars().for_each(|c| a.typed(c));
+            let l = a.lesson.as_ref().unwrap();
+            println!("{typed:18} errors {} (right: {errors}), position {}", l.bad.len(), l.i);
+            assert_eq!((l.bad.len(), l.i), (errors, 12), "{typed}");
+        }
         let _ = std::fs::remove_dir_all(a.file.parent().unwrap());
     }
 }
