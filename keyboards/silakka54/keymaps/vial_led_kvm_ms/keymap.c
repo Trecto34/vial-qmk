@@ -3,6 +3,7 @@
 
 #include QMK_KEYBOARD_H
 #include "ms/ms_qmk.h"
+#include "ms/game_layer.h"
 
 // v4.1: dedicated game layer (autocorrect hard-bypass + SOCD)
 enum silakka_layers { _BASE = 0, _FN = 1, _GAME = 6 };
@@ -156,6 +157,10 @@ const rgblight_segment_t *const PROGMEM my_rgb_layers[] = RGBLIGHT_LAYERS_LIST(
 
 // Global vars
 static uint8_t current_layer = 0;
+
+// Tells the PC panel (silakka-panel) which layer is active. The usage is above the maximum of the media
+// report (0x02A0), so computers ignore it. Keep the same number in panel.rs.
+#define LAYER_REPORT 0x0300
 static bool caps_lock = false;
 static bool caps_word = false;
 static bool pt_active = false;
@@ -227,8 +232,16 @@ bool led_update_user(led_t led_state) {
 
 // Update LED when layers change (unless overridden by caps states)
 layer_state_t layer_state_set_user(layer_state_t state) {
-    current_layer = get_highest_layer(state);
-    ms_qmk_game_layer(layer_state_is(_GAME));  // v4.1: hard-bypass autocorrect on the game layer
+    static bool aside = false;
+    bool        game;
+    state = ms_game_aside(state, &aside, &game);
+    uint8_t layer = get_highest_layer(state);
+    if (layer != current_layer) {
+        host_consumer_send(LAYER_REPORT | layer);
+        host_consumer_send(0);
+    }
+    current_layer = layer;
+    ms_qmk_game_layer(game);  // v4.1: hard-bypass autocorrect on the game layer
     rgb_render_state();
     return state;
 }
@@ -248,8 +261,22 @@ enum kvm_keycodes {
     MS_PT,                // explicitly select Brazilian Portuguese S1
     MS_OFF,               // explicitly turn makes-sense off
     MS_SOCD,              // cycle layer-gated SOCD: off -> neutral -> last-win
-    MS_CAO,               // type "ção"
+    MS_CAO,               // type "ção". From here to MS_TEXT_LAST: same order as TEXTS in ms_qmk.c
     MS_COES,              // type "ções"
+    MS_A_ACUTE,           // á é í ó ú: vowel + the key above it
+    MS_E_ACUTE,
+    MS_I_ACUTE,
+    MS_O_ACUTE,
+    MS_U_ACUTE,
+    MS_A_TILDE,           // ã ê: vowel + the key below it
+    MS_E_CIRC,
+    MS_QUE,               // whole words
+    MS_COM,
+    MS_VOCE,
+    MS_YOU,
+    MS_TEXT_LAST = MS_YOU,
+    MS_MAGIC,             // types the letter that would use the same finger again, or repeats the last letter
+    MS_ACCENT,            // puts an accent on the last letter; more taps = other accents
 };
 
 #ifndef KVM_TAP_DELAY_MS
@@ -281,8 +308,16 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         }
         return false;
     }
-    if (keycode == MS_CAO || keycode == MS_COES) {
-        if (record->event.pressed) ms_qmk_type_ending(keycode == MS_COES);
+    if (keycode >= MS_CAO && keycode <= MS_TEXT_LAST) {
+        if (record->event.pressed) ms_qmk_type_text(keycode - MS_CAO);
+        return false;
+    }
+    if (keycode == MS_MAGIC) {
+        if (record->event.pressed) ms_qmk_magic();
+        return false;
+    }
+    if (keycode == MS_ACCENT) {
+        if (record->event.pressed) ms_qmk_accent();
         return false;
     }
     return ms_qmk_key(keycode, record, MS_TOGG, MS_STAT, MS_EN, MS_PT, MS_OFF, MS_SOCD);

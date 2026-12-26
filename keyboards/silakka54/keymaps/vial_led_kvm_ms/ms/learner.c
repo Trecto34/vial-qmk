@@ -1,5 +1,6 @@
 // v4.1 adaptive learner. See learner.h. Pure C, no QMK, ~17 KB SRAM.
 #include "learner.h"
+#include "keyboard.h"
 
 #include <string.h>
 
@@ -138,11 +139,7 @@ static uint8_t slip_ema[26];     // per-key spatial slip tendency (Q8 EMA of obs
 static uint8_t drop_ema[26];     // per-key double-tap/drop rate
 
 static uint8_t key_of(uint8_t c) { return (c >= 'a' && c <= 'z') ? (uint8_t)(c - 'a') : 0xFF; }
-static bool opposite_hand(uint8_t a, uint8_t b) {
-    // Silakka54 split: left hand a-g/q-t/1-5, right hand h-;/y-p/6-0
-    static const bool right[26] = {0,0,0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,0,0,0,1,1,1,1,1,1};
-    return right[a] != right[b];
-}
+static bool opposite_hand(uint8_t a, uint8_t b) { return kb_opposite_hands((uint8_t)('a' + a), (uint8_t)('a' + b)); }
 
 void ms_learn_motor_transpose_boost(uint8_t a, uint8_t b) {
     if (a > 25 || b > 25) return;

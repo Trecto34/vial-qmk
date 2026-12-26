@@ -10,7 +10,19 @@
         {"name": "MS\nOff", "title": "makes-sense: turn off", "shortName": "MSOff"},
         {"name": "MS\nSOCD", "title": "game layer SOCD: cycle off / neutral / last-win", "shortName": "MSocd"},
         {"name": "ção", "title": "Type the ending ção", "shortName": "ção"},
-        {"name": "ções", "title": "Type the ending ções", "shortName": "ções"}
+        {"name": "ções", "title": "Type the ending ções", "shortName": "ções"},
+        {"name": "á", "title": "Type á", "shortName": "á"},
+        {"name": "é", "title": "Type é", "shortName": "é"},
+        {"name": "í", "title": "Type í", "shortName": "í"},
+        {"name": "ó", "title": "Type ó", "shortName": "ó"},
+        {"name": "ú", "title": "Type ú", "shortName": "ú"},
+        {"name": "ã", "title": "Type ã", "shortName": "ã"},
+        {"name": "ê", "title": "Type ê", "shortName": "ê"},
+        {"name": "que", "title": "Type que", "shortName": "que"},
+        {"name": "com", "title": "Type com", "shortName": "com"},
+        {"name": "você", "title": "Type você", "shortName": "você"},
+        {"name": "you", "title": "Type you", "shortName": "you"},
+        {"name": "Magic", "title": "Type the same-finger partner of the last letter, or repeat it", "shortName": "Magic"}, {"name": "Accent", "title": "Put an accent on the last letter; tap again for the next accent", "shortName": "Acnt"}
     ],
     "matrix": {
         "rows": 10,

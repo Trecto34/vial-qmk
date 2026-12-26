@@ -171,12 +171,19 @@ static uint16_t punct_tok_id(char c) {
 
 // --- Silakka54 physical key coordinates ---
 typedef struct { uint8_t hand, col, row; } silakka_key_t;
-static const silakka_key_t SILAKKA_KEYS[26] = {
+// QWERTY until the firmware sends the live layout (kb_set_key_pos)
+static silakka_key_t SILAKKA_KEYS[26] = {
     {0, 0, 1}, {0, 4, 2}, {0, 2, 2}, {0, 2, 1}, {0, 2, 0}, {0, 3, 1}, {0, 4, 1},
     {1, 0, 1}, {1, 2, 0}, {1, 1, 1}, {1, 2, 1}, {1, 3, 1}, {1, 1, 2}, {1, 0, 2},
     {1, 3, 0}, {1, 4, 0}, {0, 0, 0}, {0, 3, 0}, {0, 1, 1}, {0, 4, 0}, {1, 1, 0},
     {0, 3, 2}, {0, 1, 0}, {0, 1, 2}, {1, 0, 0}, {0, 0, 2},
 };
+
+void kb_set_key_pos(uint8_t letter, uint8_t hand, uint8_t col, uint8_t row) {
+    if (letter >= 'a' && letter <= 'z') SILAKKA_KEYS[letter - 'a'] = (silakka_key_t){hand, col, row};
+}
+
+bool kb_opposite_hands(uint8_t a, uint8_t b) { return SILAKKA_KEYS[a - 'a'].hand != SILAKKA_KEYS[b - 'a'].hand; }
 
 static uint8_t silakka_key_dist(uint8_t a, uint8_t b) {
     a = ms_strip_accent(a);

@@ -29,6 +29,9 @@ bool kb_open_v4(const uint8_t *v4_model, const uint8_t *words, const uint8_t *bi
 // Instant 0.001ms dictionary swap while preserving unified bilingual GRU state & Viterbi lattice!
 bool kb_swap_lang_v4(const uint8_t *words, const uint8_t *bigrams, const uint8_t *bloom, kb_lang_t lang);
 
+// Where a letter is: hand 0 left, 1 right, 2 thumb; column 0 = leftmost of that half; row 0 = top.
+void kb_set_key_pos(uint8_t letter, uint8_t hand, uint8_t col, uint8_t row);
+bool kb_opposite_hands(uint8_t a, uint8_t b);  // two letters a-z
 kb_lang_t kb_lang(void);
 void kb_set_mode(kb_mode_t mode);
 kb_mode_t kb_mode(void);

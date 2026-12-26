@@ -1,4 +1,5 @@
 #include "ms_qmk.h"
+#include "accent.h"
 #include "debounce.h"
 #include "hardware/watchdog.h"  // v4.2.1: hardware WDT self-heals any Core 0/1 hang
 
@@ -290,6 +291,12 @@ static ms_ai_combo_state_t ai_combo;
 static socd_state_t socd;
 static uint8_t socd_applied = 0;   // logical mask currently registered
 static uint32_t last_keypress_at = 0;
+#define ACCENT_WINDOW_MS 5000
+static uint8_t magic_prev = 0;
+// The characters before the cursor, as typed. The accent key changes the last one.
+static uint8_t near_ch[8];
+static uint8_t near_n = 0;
+static ms_accent_t accent; // n = 0: no cycle
 static bool learn_dirty = false;
 
 // SOCD key index for a keycode (A D W S), 0xFF if not tracked
@@ -844,6 +851,21 @@ static bool held_exceeded(void) {
     return false;
 }
 
+// The autocorrect ranks slips by key distance, so it must know where the letters of the live layout are.
+static void sync_key_positions(void) {
+    for (uint8_t row = 0; row < MATRIX_ROWS; row++) {
+        for (uint8_t col = 0; col < MATRIX_COLS; col++) {
+            uint16_t kc = dynamic_keymap_get_keycode(0, row, col);
+            if (kc < KC_A || kc > KC_Z) continue;
+            uint8_t r = row % 5;
+            bool right = row >= 5;
+            // Column 0 is the outer column on both halves. A thumb letter is near no other letter.
+            if (r == 4) kb_set_key_pos((uint8_t)('a' + kc - KC_A), 2, 0, 0);
+            else kb_set_key_pos((uint8_t)('a' + kc - KC_A), right, right ? (uint8_t)(5 - col) : (uint8_t)(col ? col - 1 : 0), (uint8_t)(r ? r - 1 : 0));
+        }
+    }
+}
+
 void ms_qmk_init(void) {
     if (!is_keyboard_master()) return;
     memset(held, 0, sizeof held);
@@ -861,6 +883,7 @@ void ms_qmk_init(void) {
     game_layer_v = false;
     manual_ai_off = false;
     memset(&ai_combo, 0, sizeof ai_combo);
+    sync_key_positions();
     ms_ring_init();  // v4.1: restore adaptive learner state (user dict, bigrams, motor, tau, SOCD)
     __dmb();
     core1_go = true;
@@ -869,6 +892,40 @@ void ms_qmk_init(void) {
     // or a wedged Core 1 (heartbeat stalls -> Core 0 stops petting) reboots the
     // keyboard cleanly in <= 4 s instead of freezing until the cable is pulled.
     watchdog_enable(4000, false);
+}
+
+static void near_push(uint8_t c) {
+    if (near_n == sizeof near_ch) memmove(near_ch, near_ch + 1, --near_n);
+    near_ch[near_n++] = c;
+}
+
+// Last typed letter in lower case, for the magic key. Anything that is not a character clears it.
+static void magic_note(uint16_t kc, keyrecord_t *record) {
+    if (IS_QK_MOD_TAP(kc) || IS_QK_LAYER_TAP(kc)) {
+        if (record->tap.count == 0) return;
+        kc &= 0xFF;
+    }
+    if (is_modifier_kc(kc) || is_layer_kc(kc)) return;
+    uint8_t mods = tx_active ? tx_user_mods : (get_mods() | get_oneshot_mods());
+    magic_prev = (mods & ~MOD_MASK_SHIFT) ? 0 : typed_char_abnt2(kc, false);
+
+    accent.n = 0;
+    bool upper = (mods & MOD_MASK_SHIFT) != 0;
+    if (kc >= KC_A && kc <= KC_Z) {
+#ifdef CAPS_WORD_ENABLE
+        upper = upper || is_caps_word_on();
+#endif
+        upper ^= host_keyboard_led_state().caps_lock;
+    }
+    uint8_t c = (mods & ~MOD_MASK_SHIFT) ? 0 : typed_char_abnt2(kc, upper);
+    if (kc == KC_BSPC && !(mods & ~MOD_MASK_SHIFT)) {
+        if (near_n) near_n--;
+    } else if (c) {
+        uint8_t accented = combine_dead(pending_dead, kc, upper);
+        near_push(accented ? accented : c);
+    } else if (kc != KC_LBRC && kc != KC_QUOT) { // a dead key shows nothing yet
+        near_n = 0;
+    }
 }
 
 bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
@@ -899,8 +956,10 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
     bool ours = (keycode == kc_togg || keycode == kc_stat ||
                  keycode == kc_en || keycode == kc_pt || keycode == kc_off || keycode == kc_socd);
     uint32_t now = timer_read32();
+    if (now - last_keypress_at > 2000) sync_key_positions();  // Vial can change the layout at any time
     last_keypress_at = now;
     bool ai_off = autocorrect_bypassed();
+    if (record->event.pressed) magic_note(keycode, record);
 
     if (!record->event.pressed) {
         // v4.1 layer-gated hardware SOCD: releases go through the state machine while gaming
@@ -925,7 +984,8 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
             return false;
         }
         // A held one-shot mod: restore it first, so that QMK can release it (else it stays down).
-        if (tx_active && IS_QK_ONE_SHOT_MOD(keycode)) tx_flush_sync();
+        // The same for the Super layer key.
+        if (tx_active && (IS_QK_ONE_SHOT_MOD(keycode) || IS_QK_LAYER_MOD(keycode))) tx_flush_sync();
         if (tx_active && is_plain_mod_kc(keycode)) {
             tx_user_mods &= (uint8_t)~MOD_BIT(keycode);
             return false;
@@ -955,6 +1015,7 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
             if (record->tap.count == 0) return true;
             tkc = tkc & 0xFF;
         }
+        if (IS_QK_LAYER_MOD(tkc)) tx_flush_sync(); // it presses Super: the replay must not type with it
         if (is_layer_kc(tkc)) return true;
 
         bool caps_on = host_keyboard_led_state().caps_lock;
@@ -1073,6 +1134,7 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
         undo_valid && timer_elapsed32(undo_at) <= UNDO_FIX_WINDOW_MS) {
         undo_valid = false;
         pending_dead = DEAD_NONE;
+        near_n = 0;
 
         tx_begin_if_needed();
         for (uint8_t i = 0; i < undo_bspc_len; i++) tx_push_op(KC_BSPC, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS);
@@ -1118,27 +1180,31 @@ bool ms_qmk_key(uint16_t keycode, keyrecord_t *record,
     return true;
 }
 
-// Types a word ending ("ção") for one key, and tells the autocorrect about each character.
-void ms_qmk_type_ending(bool plural) {
-    static const uint8_t ENDING[2][5] = {{MS_CH_C_CED, MS_CH_A_TILDE, 'o'}, {MS_CH_C_CED, MS_CH_O_TILDE, 'e', 's'}};
+// Types a text for one key, and tells the autocorrect about each character.
+// Shift makes the first letter a capital, or all letters with shift_all.
+static void type_chars(const uint8_t *text, bool shift_all) {
     if (!core1_go) return;
     tx_flush_sync();
     uint8_t mods = get_mods() | get_oneshot_mods();
     if (mods & ~MOD_MASK_SHIFT) return;
-    bool upper = (mods & MOD_MASK_SHIFT) != 0;
+    bool first_upper = (mods & MOD_MASK_SHIFT) != 0;
+    bool upper = first_upper && shift_all;
 #ifdef CAPS_WORD_ENABLE
     upper = upper || is_caps_word_on();
 #endif
     bool caps = host_keyboard_led_state().caps_lock;
     uint32_t now = timer_read32();
     last_keypress_at = now;
+    accent.n = 0;
     undo_valid = false;
     pending_dead = DEAD_NONE;
     clear_oneshot_mods();
     tx_begin_if_needed();
-    for (const uint8_t *p = ENDING[plural]; *p; p++) {
+    for (const uint8_t *p = text; *p; p++) {
         uint8_t c = *p;
-        if (upper) c = ms_is_accent_lower(c) ? (uint8_t)(c + MS_CH_UPPER_BIT) : (uint8_t)(c - 'a' + 'A');
+        magic_prev = c;
+        if (upper || (first_upper && p == text)) c = ms_is_accent_lower(c) ? (uint8_t)(c + MS_CH_UPPER_BIT) : (uint8_t)(c - 'a' + 'A');
+        near_push(c);
         tx_push_abnt2_char(c);
         if (!caps && !autocorrect_bypassed()) {
             record_seq((char)c, true);
@@ -1148,6 +1214,57 @@ void ms_qmk_type_ending(bool plural) {
     if (caps && !autocorrect_bypassed()) {
         record_seq(0, false);
         push_evt(EVT_OTHER, 0, core0_seq, now);
+    }
+    tx_work();
+}
+
+void ms_qmk_type_text(uint8_t index) {
+    // Same order as the keycodes from MS_CAO in keymap.c
+    static const uint8_t TEXTS[][5] = {
+        {MS_CH_C_CED, MS_CH_A_TILDE, 'o'}, {MS_CH_C_CED, MS_CH_O_TILDE, 'e', 's'},
+        {MS_CH_A_ACUTE}, {MS_CH_E_ACUTE}, {MS_CH_I_ACUTE}, {MS_CH_O_ACUTE}, {MS_CH_U_ACUTE},
+        {MS_CH_A_TILDE}, {MS_CH_E_CIRC},
+        {'q', 'u', 'e'}, {'c', 'o', 'm'}, {'v', 'o', 'c', MS_CH_E_CIRC}, {'y', 'o', 'u'},
+    };
+    if (index < ARRAY_SIZE(TEXTS)) type_chars(TEXTS[index], index < 2);  // endings: ÇÃO, words: Você
+}
+
+// The magic key: the partner uses the same finger on the Capivara layout, so the thumb types it. Other letters repeat.
+// Keep the same pairs in magic() of pc/silakka-trainer/src/layout.rs.
+void ms_qmk_magic(void) {
+    static const char NEXT[] = "ubcdofghissssfepurstavwxyz";  // for a to z
+    uint8_t c = magic_prev == MS_CH_C_CED ? 'o' : ms_strip_accent(magic_prev);
+    if (c < 'a' || c > 'z') return;
+    if (magic_prev != MS_CH_C_CED) c = (uint8_t)NEXT[c - 'a'];
+    type_chars((const uint8_t[]){c, 0}, false);
+}
+
+// The accent key: puts an accent on the last letter (c gives ç). The next tap gives the next accent, then no accent.
+void ms_qmk_accent(void) {
+    if (!core1_go || !near_n) return;
+    if (last_keypress_at && timer_elapsed32(last_keypress_at) > ACCENT_WINDOW_MS) return; // the cursor can be in another place
+    tx_flush_sync();
+    if ((get_mods() | get_oneshot_mods()) & ~MOD_MASK_SHIFT) return;
+    if (host_keyboard_led_state().caps_lock) return; // shortcut: no accents with Caps Lock; Caps Word works
+
+    uint8_t c = ms_accent_next(near_ch, near_n, &accent);
+    if (!c) return;
+
+    uint32_t now = timer_read32();
+    last_keypress_at = now;
+    undo_valid = false;
+    pending_dead = DEAD_NONE;
+    magic_prev = ms_tolower(c);
+    near_ch[near_n - 1] = c;
+    clear_oneshot_mods();
+    tx_begin_if_needed();
+    tx_push_op(KC_BSPC, false, KVM_KEY_HOLD_MS, KVM_KEY_GAP_MS);
+    tx_push_abnt2_char(c);
+    if (!autocorrect_bypassed()) {
+        record_seq(0, false);
+        push_evt(EVT_BSPC, 0, core0_seq, now);
+        record_seq((char)c, true);
+        push_evt(EVT_CHAR, (char)c, core0_seq, now);
     }
     tx_work();
 }
@@ -1166,6 +1283,8 @@ static void emit_fix(const ms_fix_msg_t *msg) {
         tail[i] = r->ch;
     }
     tail[delta] = 0;
+    near_n = accent.n = 0;
+    for (uint32_t i = 0; i < delta; i++) near_push((uint8_t)tail[i]);
 
     tx_begin_if_needed();
     uint8_t total_bspc = (uint8_t)(msg->bspc + delta);
