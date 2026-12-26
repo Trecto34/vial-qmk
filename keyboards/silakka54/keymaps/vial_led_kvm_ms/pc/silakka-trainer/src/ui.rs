@@ -2,13 +2,13 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, VariableFont};
 
 pub type Rgb = (u8, u8, u8);
-pub const BG: Rgb = (0, 0, 0);
-pub const CARD: Rgb = (20, 20, 22);
-pub const LINE: Rgb = (52, 52, 56);
-pub const TEXT: Rgb = (238, 238, 240);
-pub const DIM: Rgb = (150, 150, 156);
-pub const FAINT: Rgb = (84, 84, 92);
-pub const RED: Rgb = (224, 35, 44);
+pub const BG: Rgb = (17, 18, 22);
+pub const CARD: Rgb = (35, 37, 44);
+pub const LINE: Rgb = (56, 59, 70);
+pub const TEXT: Rgb = (232, 232, 236);
+pub const DIM: Rgb = (142, 146, 160);
+pub const FAINT: Rgb = (92, 96, 110);
+pub const RED: Rgb = (240, 128, 116);
 pub const GREEN: Rgb = (143, 214, 148);
 pub const YELLOW: Rgb = (255, 200, 87);
 pub const BLUE: Rgb = (120, 200, 255);

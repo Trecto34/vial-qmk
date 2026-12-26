@@ -1,10 +1,13 @@
 //! Silakka54 key map and live WPM, as a panel at the bottom of the side monitor.
-//! It reads the HID reports of the keyboard. It has its own reserved space, so it never covers a window.
+//! It shows one layer at a time: the keyboard reports its layer (LAYER_REPORT in keymap.c), and the panel follows it.
+//! It has its own reserved space, so it never covers a window.
+mod keys;
 #[allow(dead_code)] // shared with the trainer
 mod layout;
 #[allow(dead_code)]
 mod ui;
 
+use keys::*;
 use layout::{Layout, Pos};
 use smithay_client_toolkit as sctk;
 use sctk::compositor::{CompositorHandler, CompositorState, Region};
@@ -26,29 +29,18 @@ use ui::*;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 const W: usize = 1080;
-const H: usize = 296;
-const KW: f32 = 78.0;
-const KH: f32 = 49.0;
-const GAP: f32 = 6.0;
-const MX: f32 = 22.0; // margins
+const H: usize = 318;
+const MX: f32 = 20.0; // margins
 const MY: f32 = 12.0;
+const LAYER_REPORT: u16 = 0x0300; // media usage that computers ignore; the low byte is the layer
 const LIT_S: f64 = 0.35; // how long a pressed key stays red
 const SAVE_S: f64 = 15.0;
-/// layer, name, right corner, bottom corner
-const CORNERS: [(usize, &str, bool, bool); 4] = [(4, "Symbols", false, false), (2, "Numpad", true, false), (1, "Fn", false, true), (3, "Mouse", true, true)];
-
-/// Top left pixel of a key.
-fn place((r, c): Pos) -> (f32, f32) {
-    let x = MX + c as f32 * (KW + GAP);
-    (if r < 5 { x } else { W as f32 - x - KW }, MY + (r % 5) as f32 * (KH + GAP))
-}
 
 /// The drawn key map of one layout, and the way back from a HID code to a key.
 struct Board {
     layout: Layout,
     place_of: HashMap<u16, Pos>,
-    normal: Vec<u32>,
-    pressed: Vec<u32>,
+    views: HashMap<usize, [Vec<u32>; 2]>, // layer -> all keys normal, all keys pressed
     fonts: Fonts,
 }
 
@@ -59,77 +51,93 @@ impl Board {
         for layer in [3, 2, 1, 4, 0] {
             // the last one wins: base, symbols, Fn, numpad
             for &p in &layout.order {
-                let kc = match layout.keys[layer][p.0][p.1] { 0x442A => 0x2A, 0x571E => 0xE2, 0x571F => 0x29, kc => kc };
+                let kc = match layout.keys[layer][p.0][p.1] { 0x442A => 0x2A, 0x571E => 0xE2, 0x571F => 0x29, layout::KC_SUPER_LAYER => 0xE3, kc => kc };
                 place_of.insert(kc, p);
             }
         }
-        let mut b = Board { layout, place_of, normal: vec![], pressed: vec![], fonts: Fonts::new() };
-        (b.normal, b.pressed) = (b.draw(false), b.draw(true));
-        Ok(b)
+        Ok(Board { layout, place_of, views: HashMap::new(), fonts: Fonts::new() })
     }
 
     fn canvas<'a>(&'a self, px: &'a mut [u32]) -> Canvas<'a> {
         Canvas { px, w: W, h: H, s: 1.0, ox: 0.0, fonts: &self.fonts }
     }
 
-    fn draw(&self, on: bool) -> Vec<u32> {
+    fn draw(&self, layer: usize, on: bool) -> Vec<u32> {
         let mut px = vec![0; W * H];
         let mut c = self.canvas(&mut px);
         c.clear();
         for &p in &self.layout.order {
-            let (x, y) = place(p);
-            c.rect(x, y, KW, KH, 9.0, if on { RED } else { CARD }, if on { RED } else { LINE }, 1.0);
-            let t = self.layout.label(0, p);
-            let one = t.chars().count() == 1;
-            c.center(x + KW / 2.0, y + KH / 2.0, &t, if one { 19.0 } else { 13.0 }, true, if one || on { TEXT } else { DIM });
-            for (layer, _, right, bottom) in CORNERS {
-                let t = self.layout.label(layer, p);
-                let size = if t.chars().count() == 1 { 13.0 } else { 10.0 };
-                let tx = if right { x + KW - 7.0 - c.width(&t, size, true) } else { x + 7.0 };
-                c.text(tx, if bottom { y + KH - 10.0 } else { y + 10.0 }, &t, size, true, if on { TEXT } else { LAYER[layer] });
-            }
+            draw_key(&mut c, &self.layout, layer, p, (MX, MY), if on { Mark::Press } else { Mark::None });
         }
-        // Colour legend, bottom right.
-        let (x0, y0) = (W as f32 - MX - 3.0 * (KW + GAP) + 14.0, MY + 4.0 * (KH + GAP) + 11.0);
-        c.text(x0, y0, if self.layout.name == "enthium" { "ENTHIUM PT" } else { "COLEMAK DH" }, 12.0, true, DIM);
-        for (layer, name, right, bottom) in CORNERS {
-            let (x, y) = (x0 + if right { 90.0 } else { 0.0 }, y0 + if bottom { 34.0 } else { 18.0 });
-            c.rect(x, y - 3.5, 7.0, 7.0, 3.5, LAYER[layer], LAYER[layer], 0.0);
-            c.text(x + 12.0, y, name, 11.0, true, TEXT);
-        }
+        // Bottom left: which layer this is, and how to get it.
+        let (x, y) = (MX + 4.0, H as f32 - 50.0);
+        c.text(x, y, NAMES[layer.min(7)], 25.0, true, if layer == 0 { TEXT } else { layer_colour(layer) });
+        c.text(x, y + 25.0, &self.how(layer), 12.0, false, DIM);
         px
     }
 
-    /// The key of a pressed HID code. For Fn it is a guess: the keyboard does not report its layers.
-    fn find(&self, code: u16, mods: u8) -> Option<Pos> {
+    /// How to open or close a layer, in a few words.
+    fn how(&self, layer: usize) -> String {
+        let l = &self.layout;
+        let key = |on: usize, hold: bool| l.order.iter().copied().find(|p| opens(l.keys[on][p.0][p.1]) == Some((layer, hold)));
+        if layer == 0 {
+            return match l.name.as_str() { "lontra" => "Lontra", "capivara" => "Capivara", "enthium" => "Enthium PT", _ => "Colemak DH" }.into();
+        }
+        if let Some(p) = key(0, true) {
+            let t = l.label(0, p);
+            return format!("while you hold {}", if t == "Fn" || t == "Mouse" { "the thumb key" } else { full(&t) });
+        }
+        key(1, false).map_or(String::new(), |p| format!("{} + {} turns it off", NAMES[1], l.label(0, p)))
+    }
+
+    /// The key of a pressed HID code on the active layer. On layer 0 it is a guess: old firmware does not report layers.
+    fn find(&self, layer: usize, code: u16, mods: u8) -> Option<Pos> {
+        let shift = mods & 0x22 != 0;
+        if layer > 0 {
+            let is = |p: &Pos| [code, code | 0x200].iter().zip([true, shift]).any(|(k, ok)| ok && self.layout.keys[layer][p.0][p.1] == *k);
+            if let Some(p) = self.layout.order.iter().copied().find(is) {
+                return Some(p);
+            }
+        }
         let code = if mods & 0x11 != 0 { *self.layout.ctrl.get(&code).unwrap_or(&code) } else { code };
-        let shifted = if mods & 0x22 != 0 { self.place_of.get(&(code | 0x200)) } else { None };
+        let shifted = if shift { self.place_of.get(&(code | 0x200)) } else { None };
         if shifted.is_some() && !self.layout.keys[0].iter().flatten().any(|k| *k == code) {
             return shifted.copied();
         }
         self.place_of.get(&code).copied()
     }
 
-    fn frame(&self, s: &Shown) -> Vec<u32> {
-        let mut px = self.normal.clone();
+    fn frame(&mut self, s: &Shown) -> Vec<u32> {
+        if !self.views.contains_key(&s.layer) {
+            let v = [self.draw(s.layer, false), self.draw(s.layer, true)];
+            self.views.insert(s.layer, v);
+        }
+        let [normal, pressed] = &self.views[&s.layer];
+        let mut px = normal.clone();
         for &p in &s.lit {
-            let (x, y) = place(p);
-            for row in y as usize..(y + KH) as usize + 1 {
+            let (x, y, w, h) = place(p);
+            let (x, y) = (x + MX, y + MY);
+            for row in y as usize..(y + h) as usize + 1 {
                 let a = row * W + x as usize;
-                px[a..a + KW as usize + 1].copy_from_slice(&self.pressed[a..a + KW as usize + 1]);
+                px[a..a + w as usize + 1].copy_from_slice(&pressed[a..a + w as usize + 1]);
             }
         }
-        let y = MY + 4.0 * (KH + GAP);
+        // Bottom right: the speed.
         let mut c = self.canvas(&mut px);
-        let x = MX + 10.0 + c.text(MX + 2.0, y + 31.0, &s.wpm.to_string(), 44.0, true, TEXT);
-        c.text(x, y + 20.0, "WPM", 13.0, true, RED);
-        c.text(x, y + 38.0, &format!("avg {}  ·  peak {}  ·  {}", s.avg5, s.peak, s.keys), 12.0, false, DIM);
+        let (right, y) = (W as f32 - MX - 4.0, H as f32 - 50.0);
+        let x = right - c.width("wpm", 13.0, true);
+        c.text(x, y + 3.0, "wpm", 13.0, true, DIM);
+        let n = s.wpm.to_string();
+        c.text(x - 7.0 - c.width(&n, 32.0, true), y, &n, 32.0, true, TEXT);
+        let t = format!("average {}  ·  best {}", s.avg5, s.peak);
+        c.text(right - c.width(&t, 12.0, false), y + 25.0, &t, 12.0, false, DIM);
         px
     }
 }
 
 #[derive(PartialEq, Clone, Default)]
 struct Shown {
+    layer: usize,
     lit: BTreeSet<Pos>,
     wpm: usize,
     avg5: usize,
@@ -151,6 +159,7 @@ struct Meter {
     lit: HashMap<Pos, f64>, // key -> time when it goes dark
     prev: BTreeSet<u16>,
     prev_mods: u8,
+    layer: usize,
     stats: Stats,
 }
 
@@ -164,7 +173,7 @@ impl Meter {
                 self.presses.push_back(now);
                 self.stats.keys += 1;
             }
-            if let Some(p) = b.find(c, mods) {
+            if let Some(p) = b.find(self.layer, c, mods) {
                 self.lit.insert(p, now + LIT_S);
             }
         }
@@ -178,6 +187,16 @@ impl Meter {
         (self.prev, self.prev_mods) = (codes, mods);
     }
 
+    /// A media report: [id 4, low byte, high byte]. Returns true if it is a layer report.
+    fn media(&mut self, b: &Board, data: &[u8]) -> bool {
+        let [4, layer, high] = *data else { return false };
+        let ours = high as u16 == LAYER_REPORT >> 8 && (layer as usize) < b.layout.keys.len();
+        if ours {
+            self.layer = layer as usize;
+        }
+        ours
+    }
+
     fn show(&mut self, now: f64) -> Shown {
         while self.presses.front().is_some_and(|t| now - t > 300.0) {
             self.presses.pop_front();
@@ -185,16 +204,16 @@ impl Meter {
         self.lit.retain(|_, t| *t > now);
         let wpm = self.presses.iter().filter(|t| now - **t <= 60.0).count() / 5;
         self.stats.peak = self.stats.peak.max(wpm);
-        Shown { lit: self.lit.keys().copied().collect(), wpm, avg5: self.presses.len() / 25, peak: self.stats.peak, keys: self.stats.keys }
+        Shown { layer: self.layer, lit: self.lit.keys().copied().collect(), wpm, avg5: self.presses.len() / 25, peak: self.stats.peak, keys: self.stats.keys }
     }
 }
 
-/// The keyboard interface of the Silakka54 (boot keyboard descriptor).
-fn find_keyboard() -> Option<PathBuf> {
+/// An interface of the Silakka54. Usage 6 = keyboard, usage 2 = mouse, media keys and the layer.
+fn find_interface(usage: u8) -> Option<PathBuf> {
     let mut all: Vec<PathBuf> = std::fs::read_dir("/sys/class/hidraw").ok()?.flatten().map(|e| e.path()).collect();
     all.sort();
     let ours = |p: &Path| {
-        std::fs::read(p.join("device/report_descriptor")).is_ok_and(|d| d.starts_with(&[5, 1, 9, 6]))
+        std::fs::read(p.join("device/report_descriptor")).is_ok_and(|d| d.starts_with(&[5, 1, 9, usage]))
             && std::fs::read_to_string(p.join("device/uevent")).is_ok_and(|u| u.contains("00001212"))
     };
     all.into_iter().find(|p| ours(p)).map(|p| Path::new("/dev").join(p.file_name().unwrap()))
@@ -281,7 +300,7 @@ fn main() -> Res<()> {
     let mut board = Board::new(Layout::active())?;
     let mut meter = Meter { stats: load_stats(&stats_file), ..Default::default() };
     let mut shown: Option<Shown> = None;
-    let mut keyboard: Option<std::fs::File> = None;
+    let (mut keyboard, mut media): (Option<std::fs::File>, Option<std::fs::File>) = (None, None);
     let (mut next_check, mut next_save) = (0.0, unix() + SAVE_S);
 
     loop {
@@ -302,11 +321,13 @@ fn main() -> Res<()> {
                 shown = None;
             }
             if keyboard.is_none() {
-                if let Some(p) = find_keyboard() {
+                if let Some(p) = find_interface(6) {
                     match std::fs::File::open(&p) {
                         Ok(f) => {
                             println!("keyboard: {}", p.display());
                             keyboard = Some(f);
+                            media = find_interface(2).and_then(|p| std::fs::File::open(p).ok());
+                            meter.layer = 0;
                             (meter.prev, meter.prev_mods) = (BTreeSet::new(), 0);
                         }
                         Err(e) => eprintln!("cannot open {}: {e}", p.display()),
@@ -334,10 +355,18 @@ fn main() -> Res<()> {
         let mut fds = [
             libc::pollfd { fd: conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: keyboard.as_ref().map_or(-1, |k| k.as_raw_fd()), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: media.as_ref().map_or(-1, |k| k.as_raw_fd()), events: libc::POLLIN, revents: 0 },
         ];
-        // SAFETY: fds is a valid array of two entries, and both files stay open during the call.
-        unsafe { libc::poll(fds.as_mut_ptr(), 2, ((wake - now).max(0.0) * 1000.0) as i32 + 1) };
+        // SAFETY: fds is a valid array of three entries, and all files stay open during the call.
+        unsafe { libc::poll(fds.as_mut_ptr(), 3, ((wake - now).max(0.0) * 1000.0) as i32 + 1) };
         if fds[0].revents != 0 { guard.read().map(drop)? } else { drop(guard) }
+        if let (true, Some(k)) = (fds[2].revents != 0, media.as_mut()) {
+            let mut data = [0; 64];
+            match k.read(&mut data) {
+                Ok(n) if n > 0 => drop(meter.media(&board, &data[..n])),
+                _ => media = None,
+            }
+        }
         if let (true, Some(k)) = (fds[1].revents != 0, keyboard.as_mut()) {
             let mut data = [0; 64];
             match k.read(&mut data) {
@@ -400,9 +429,10 @@ mod tests {
 
     #[test]
     fn keys_light_up_and_words_are_counted() {
-        for name in ["enthium", "colemak"] {
-            let b = Board::new(name).unwrap();
-            assert_eq!(b.find(0x2D, 0x02), Some((2, 2)), "_ is on the symbol layer");
+        for name in ["lontra", "capivara", "enthium", "colemak"] {
+            let mut b = Board::new(name).unwrap();
+            let at = match name { "lontra" => (8, 4), "capivara" => (3, 2), _ => (2, 2) }; // two layouts have - on the base layer
+            assert_eq!(b.find(0, 0x2D, 0x02), Some(at), "the place of _");
             let mut m = Meter::default();
             for i in 0..50 {
                 m.report(&b, &[0, 0, 0x08, 0, 0, 0, 0, 0], 100.0 + i as f64);
@@ -414,13 +444,22 @@ mod tests {
             assert!(s.lit.contains(b.place_of.get(&0xE1).unwrap()));
             let s = m.show(500.0);
             assert_eq!((s.wpm, s.avg5, s.peak, s.lit.len()), (0, 0, 10, 0));
+            // The keyboard reports a layer: the panel shows it, and ignores real media keys.
+            assert!(!m.media(&b, &[4, 0xE9, 0]) && !m.media(&b, &[4, 200, 3]) && !m.media(&b, &[2, 0, 0, 0, 0, 0]));
+            assert!(m.media(&b, &[4, 4, 3]) && m.show(500.0).layer == 4);
+            let views: Vec<_> = [0, 1, 2, 3, 4, 5, 6].map(|layer| b.frame(&Shown { layer, ..Default::default() })).into();
+            assert!((1..views.len()).all(|i| views[i] != views[i - 1]));
+            for p in b.layout.order.clone() {
+                let (x, y, w, h) = place(p);
+                assert!(x >= 0.0 && y >= 0.0 && x + w < W as f32 - MX + 1.0 && y + h < H as f32 - MY, "{p:?} is outside the panel");
+            }
             if let Ok(d) = std::env::var("SHOTS") {
-                let mut f = format!("P6 {W} {H} 255\n").into_bytes();
-                let s = Shown { lit: b.find(0x08, 0).into_iter().collect(), wpm: 38, avg5: 31, peak: 42, keys: 1019 };
-                f.extend(b.frame(&s).iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-                std::fs::write(format!("{d}/panel-{name}.ppm"), f).unwrap();
-                let all: Vec<_> = (0..256u16).flat_map(|c| [0u8, 1, 2, 3].map(|m| (c, m))).map(|(c, m)| b.find(c, m)).collect();
-                std::fs::write(format!("{d}/find-{name}.json"), serde_json::to_string(&all).unwrap()).unwrap();
+                for layer in [0, 1, 2, 3, 4, 5, 6] {
+                    let lit = if layer == 0 { b.find(0, 0x08, 0).into_iter().collect() } else { BTreeSet::new() };
+                    let mut f = format!("P6 {W} {H} 255\n").into_bytes();
+                    f.extend(b.frame(&Shown { layer, lit, wpm: 38, avg5: 31, peak: 42, keys: 1019 }).iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+                    std::fs::write(format!("{d}/{name}-{layer}.ppm"), f).unwrap();
+                }
             }
         }
     }

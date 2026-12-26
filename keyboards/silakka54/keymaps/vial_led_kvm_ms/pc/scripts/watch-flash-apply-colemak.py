@@ -18,7 +18,7 @@ import sys
 import time
 
 P = "/home/trecto/Projects/silakka54-firmware/"
-LAYOUTS = {"colemak": P + "vial-raw-colemak-2026-12-22.json", "enthium": P + "vial-raw-enthium-pt.json"}
+LAYOUTS = {"lontra": P + "vial-raw-lontra.json", "capivara": P + "vial-raw-capivara.json", "colemak": P + "vial-raw-colemak-2026-12-22.json", "enthium": P + "vial-raw-enthium-pt.json"}
 VARS = "/home/trecto/.config/hypr/config/variables.lua"
 
 

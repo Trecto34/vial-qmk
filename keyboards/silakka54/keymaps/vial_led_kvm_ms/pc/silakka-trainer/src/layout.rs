@@ -9,6 +9,8 @@ pub const LAYER_PAD: usize = 2;
 pub const LAYER_SYM: usize = 4;
 const KC_FN: u16 = 0x5221;
 const KC_SYM: u16 = 0x442A;
+const KC_ACCENT: u16 = 0x7E17; // MS_ACCENT in keymap.c
+pub const KC_SUPER_LAYER: u16 = 0x50A8; // layer 5 with Super held
 pub const KC_NUM_TOGGLE: u16 = 0x5262;
 pub const KC_MOUSE_TOGGLE: u16 = 0x5263;
 
@@ -109,6 +111,11 @@ pub fn label(kc: u16) -> String {
         0xE2 | 0x571E => "Alt",
         0xE3 => "Super",
         0x7C73 => "CapsW",
+        0x7E16 => "Magic",
+        KC_ACCENT => "Accent",
+        KC_SUPER_LAYER => "Super",
+        0x0150 => "Desk ←",
+        0x014F => "Desk →",
         0x011D => "Undo",
         0x5221 | 0x5227 => "Fn",
         0x5223 | 0x5263 => "Mouse",
@@ -128,20 +135,31 @@ pub fn split_accent(c: char) -> Option<(char, char)> {
     T.iter().find_map(|(a, from, to)| from.chars().zip(to.chars()).find(|x| x.0 == c).map(|x| (*a, x.1)))
 }
 
+/// The letter under an accent that the accent key can type: 'ã' -> 'a', 'Ç' -> 'C'. None for all other characters.
+pub fn without_accent(c: char) -> Option<char> {
+    let i = "áàâãéêíóôõúçÁÀÂÃÉÊÍÓÔÕÚÇ".chars().position(|x| x == c)?;
+    "aaaaeeiooouc".repeat(2).chars().nth(i).map(|l| if i < 12 { l } else { l.to_ascii_uppercase() })
+}
+
 impl Layout {
     /// Name of the active layout: `silakka-layout` writes it for Hyprland.
     pub fn active() -> &'static str {
         let home = std::env::var("HOME").unwrap_or_default();
         let vars = std::fs::read_to_string(format!("{home}/.config/hypr/config/variables.lua")).unwrap_or_default();
-        let enthium = vars.lines().any(|l| {
+        let is = |name: &str| vars.lines().any(|l| {
             let l: String = l.split_whitespace().collect();
-            l.starts_with("KEYBOARD=\"enthium\"")
+            l.starts_with(&format!("KEYBOARD=\"{name}\""))
         });
-        if enthium { "enthium" } else { "colemak" }
+        ["lontra", "capivara", "enthium"].into_iter().find(|n| is(n)).unwrap_or("colemak")
     }
 
     pub fn named(name: &str) -> Result<Layout, String> {
-        let file = if name == "enthium" { "vial-raw-enthium-pt.json" } else { "vial-raw-colemak-2026-12-22.json" };
+        let file = match name {
+            "lontra" => "vial-raw-lontra.json",
+            "capivara" => "vial-raw-capivara.json",
+            "enthium" => "vial-raw-enthium-pt.json",
+            _ => "vial-raw-colemak-2026-12-22.json",
+        };
         let path = format!("{}/{FW}{file}", std::env::var("HOME").unwrap_or_default());
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read the layout {path}: {e}"))?;
         #[derive(serde::Deserialize)]
@@ -204,6 +222,28 @@ impl Layout {
         Some([self.at(0, c[0])?, self.at(0, c[1])?])
     }
 
+    /// What the magic key types after `prev`. Keep the same pairs in ms_qmk_magic() of the firmware.
+    #[allow(dead_code)] // only the trainer uses it
+    pub fn magic(&self, prev: char) -> Option<(char, Pos)> {
+        let p = self.at(0, 0x7E16)?;
+        let c = prev.to_lowercase().next()?;
+        let c = split_accent(c).map_or(c, |a| a.1);
+        let next = if c == 'ç' { 'o' } else { *b"ubcdofghissssfepurstavwxyz".get((c as usize).wrapping_sub('a' as usize))? as char };
+        Some((next, p))
+    }
+
+    /// The two keys that together type an accented letter (Capivara): the vowel and the key above or below it.
+    #[allow(dead_code)] // only the trainer uses it
+    pub fn chord(&self, c: char) -> Option<[Pos; 2]> {
+        let low = c.to_lowercase().next().unwrap_or(c);
+        self.combo(0x7E0B + "áéíóúãê".chars().position(|x| x == low)? as u16)
+    }
+
+    /// The accent key of Lontra. It comes after the letter: a, then accent, gives ã.
+    pub fn accent(&self) -> Option<Pos> {
+        self.at(0, KC_ACCENT)
+    }
+
     pub fn label(&self, layer: usize, p: Pos) -> String {
         match (layer, p) {
             (LAYER_FN, (1, 5)) => "Autoc".into(), // the firmware handles these two keys (ms_qmk.c)
@@ -224,13 +264,19 @@ impl Layout {
     pub fn strokes(&self, c: char, prefer_sym: bool) -> Option<Vec<Stroke>> {
         let pick = |c: char| {
             let s = self.sym.get(&c);
-            if prefer_sym && s.is_some() { s } else { self.base.get(&c).or(s) }.copied()
+            // Lontra: a mark on the letter layer needs no thumb key.
+            let plain = self.accent().is_some() && self.base.get(&c).is_some_and(|b| !b.shift);
+            if prefer_sym && s.is_some() && !plain { s } else { self.base.get(&c).or(s) }.copied()
         };
         let low = c.to_lowercase().next().unwrap_or(c);
         if low != c {
             let mut s = self.strokes(low, prefer_sym)?;
-            s.last_mut()?.shift = true;
+            let i = if self.accent().is_some() { 0 } else { s.len() - 1 };
+            s.get_mut(i)?.shift = true;
             return Some(s);
+        }
+        if let (Some(p), Some(letter)) = (self.accent(), without_accent(c)) {
+            return Some(vec![pick(letter)?, Stroke { p, layer: 0, shift: false }]);
         }
         if let Some((accent, letter)) = split_accent(c) {
             return Some(vec![pick(accent)?, pick(letter)?]);
@@ -254,7 +300,7 @@ mod tests {
 
     #[test]
     fn every_character_of_the_word_lists_can_be_typed() {
-        for n in ["enthium", "colemak"] {
+        for n in ["lontra", "capivara", "enthium", "colemak"] {
             let l = Layout::named(n).unwrap();
             for w in [include_str!("../assets/en.txt"), include_str!("../assets/pt.txt")] {
                 for c in w.chars().filter(|c| *c != '\n') {
@@ -262,8 +308,18 @@ mod tests {
                 }
             }
             let a = l.strokes('Ã', false).unwrap();
-            assert!(a.len() == 2 && !a[0].shift && a[1].shift);
+            let shifted = if n == "lontra" { 0 } else { 1 }; // Shift goes with the letter
+            assert!(a.len() == 2 && a[shifted].shift && !a[1 - shifted].shift);
+            assert_eq!(l.strokes('ç', false).unwrap().len(), 2 - shifted);
             assert_eq!(l.strokes('~', true).unwrap().len(), 2);
+            let near = |[a, b]: [Pos; 2]| a.1 == b.1 && a.0.abs_diff(b.0) == 1;
+            assert_eq!("áéíóúãêÁ".chars().filter(|c| l.chord(*c).is_some_and(near)).count(), if n == "capivara" { 8 } else { 0 });
+            // A magic partner is on the same finger as its letter, except for q -> u.
+            for c in "aejklmnouç".chars().filter(|_| n == "capivara") {
+                let (a, b) = (l.strokes(c, false).unwrap()[0].p, l.strokes(l.magic(c).unwrap().0, false).unwrap()[0].p);
+                assert!(a != b && finger(a) == finger(b), "{c}");
+            }
+            assert_eq!(l.magic('ã').map(|m| m.0), (n == "capivara").then_some('u'));
             assert!(l.hold(LAYER_FN).is_some() && l.hold(LAYER_SYM).is_some() && l.shift().is_some());
         }
     }

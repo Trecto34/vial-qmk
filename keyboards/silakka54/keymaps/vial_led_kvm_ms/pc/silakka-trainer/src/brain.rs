@@ -106,6 +106,7 @@ pub struct State {
     again: BTreeMap<String, u8>,     // missed word -> clean repeats that it still needs
     turn: u32,
     side_turns: BTreeMap<String, u32>, // course -> turn of its last guided lesson
+    pub keyboard: bool, // false: the key map is hidden, the hint text stays
 }
 
 impl Default for State {
@@ -113,7 +114,7 @@ impl Default for State {
         State {
             goal: 25.0, lang: "both".into(), hints: "always".into(), last: "guided".into(), mouse_best: None,
             courses: BTreeMap::new(), pairs: BTreeMap::new(), confused: BTreeMap::new(), again: BTreeMap::new(),
-            turn: 0, side_turns: BTreeMap::new(),
+            turn: 0, side_turns: BTreeMap::new(), keyboard: true,
         }
     }
 }
@@ -153,6 +154,7 @@ pub struct Brain {
     pub words: Vec<Word>,
     pub rng: Rng,
     hard: BTreeSet<char>, // letters on the little fingers: they get 20% more time
+    right: BTreeSet<char>, // letters on the right half: the first letters take one from each half
     use_key: HashMap<char, f64>,
     use_pair: HashMap<(char, char), f64>,
     recent: VecDeque<String>,
@@ -173,14 +175,14 @@ pub fn plain(w: &str) -> bool {
 }
 
 impl Brain {
-    pub fn new(st: State, courses: Vec<Course>, hard: BTreeSet<char>, seed: u64, now: f64) -> Brain {
+    pub fn new(st: State, courses: Vec<Course>, hard: BTreeSet<char>, right: BTreeSet<char>, seed: u64, now: f64) -> Brain {
         let mut words = vec![];
         for (pt, text) in [(false, include_str!("../assets/en.txt")), (true, include_str!("../assets/pt.txt"))] {
             let list: Vec<(&str, f64)> = text.lines().filter_map(|l| l.split_once(' ')).map(|(w, f)| (w, f.parse().unwrap_or(1.0))).collect();
             let total: f64 = list.iter().map(|x| x.1).sum();
             words.extend(list.into_iter().map(|(w, f)| Word { w: w.into(), f: f / total, pt }));
         }
-        let mut b = Brain { st, courses, words, rng: Rng(seed | 1), hard, use_key: HashMap::new(), use_pair: HashMap::new(), recent: VecDeque::new(), now };
+        let mut b = Brain { st, courses, words, rng: Rng(seed | 1), hard, right, use_key: HashMap::new(), use_pair: HashMap::new(), recent: VecDeque::new(), now };
         b.language_changed();
         b
     }
@@ -214,6 +216,15 @@ impl Brain {
                 if id == LETTERS {
                     let u = |s: &String| self.use_key.get(&s.chars().next().unwrap()).copied().unwrap_or(0.0);
                     first.sort_by(|a, b| u(b).total_cmp(&u(a)));
+                    // The most used letter of each half comes first, so both hands start with one key.
+                    let mut top = vec![];
+                    for right in [false, true] {
+                        if let Some(i) = first.iter().position(|s| self.right.contains(&s.chars().next().unwrap()) == right) {
+                            top.push(first.remove(i));
+                        }
+                    }
+                    top.append(&mut first);
+                    first = top;
                 }
                 first.truncate(start);
                 self.st.courses.get_mut(id).unwrap().open = first;
@@ -328,7 +339,8 @@ impl Brain {
         let done = |i: &String| p.skills.get(i).is_some_and(|s| s.passed || (s.n >= 120.0 && s.acc >= 0.9));
         if acc >= 0.9 && p.open.iter().all(done) {
             let fast = p.open.iter().all(|i| p.skills[i].ms_sure() < 0.7 * self.target(id, i));
-            for _ in 0..if fast { 2 } else { 1 } {
+            // Letters open one at a time (2, 3, 4...). Other courses may open two when fast.
+            for _ in 0..if fast && id != LETTERS { 2 } else { 1 } {
                 if let Some(n) = self.next_item(id) {
                     self.st.courses.get_mut(id).unwrap().open.push(n.clone());
                     out.push(n);
@@ -351,7 +363,7 @@ impl Brain {
             return "mix";
         }
         let mut best = (f64::MAX, LETTERS);
-        for id in ["accents", "pairs", "symbols", "nav", "numbers"] {
+        for id in ["marks", "accents", "pairs", "symbols", "nav", "numbers"] {
             let words_pt = id == "accents" || id == "pairs";
             if (words_pt && self.st.lang == "en") || !self.courses.iter().any(|c| c.id == id) {
                 continue;
@@ -395,6 +407,9 @@ impl Brain {
         }
         next.values_mut().for_each(|v| v.sort_by_key(|x| x.0)); // HashMap order must not change the text
         let starts: Vec<char> = next.keys().copied().collect();
+        if starts.is_empty() {
+            return focus.to_string().repeat(3); // two letters with no pair between them: the focus key alone
+        }
         let mut w = String::new();
         for _ in 0..40 {
             let mut c = starts[self.rng.below(starts.len())];
@@ -570,7 +585,7 @@ pub mod tests {
 
     /// Returns (lessons until all letters were open, final ms per letter).
     fn school(seed: u64, lessons: usize, how: &str) -> (Option<usize>, f64) {
-        let mut b = Brain::new(State::default(), letters(), BTreeSet::new(), seed, 1e9);
+        let mut b = Brain::new(State::default(), letters(), BTreeSet::new(), BTreeSet::new(), seed, 1e9);
         let (mut s, mut all) = (Student::new(seed + 99), None);
         for l in 0..lessons {
             if l % 12 == 0 && l > 0 {
@@ -651,7 +666,7 @@ pub mod tests {
 
     #[test]
     fn missed_word_returns_until_it_is_clean_two_times() {
-        let mut b = Brain::new(State::default(), letters(), BTreeSet::new(), 5, 1e9);
+        let mut b = Brain::new(State::default(), letters(), BTreeSet::new(), BTreeSet::new(), 5, 1e9);
         let w = b.letter_lesson()[0].clone();
         b.word_done(&w, false);
         assert!(b.letter_lesson().contains(&w));

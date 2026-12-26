@@ -1,11 +1,13 @@
 //! Silakka Trainer: learn the active keyboard layout and all its layers.
 mod brain;
+mod keys;
 mod layout;
 mod lesson;
 mod ui;
 
 use brain::{Brain, State};
-use layout::{finger, label, Layout, Pos, KC_MOUSE_TOGGLE, KC_NUM_TOGGLE, LAYER_FN, LAYER_PAD};
+use keys::{full, Mark, NAMES};
+use layout::{finger, label, Layout, Pos, KC_MOUSE_TOGGLE, KC_NUM_TOGGLE, LAYER_FN};
 use lesson::{Lesson, Want};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -19,15 +21,15 @@ use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
-const TABS: [(&str, &str); 11] = [
-    ("guided", "Guided"), ("letters", "Letters"), ("accents", "Accents"), ("pairs", "Key pairs"), ("symbols", "Symbols"), ("numbers", "Numbers"),
-    ("nav", "Fn layer"), ("numpad", "Numpad"), ("mouse", "Mouse"), ("mix", "Everything"), ("keys", "Shortcuts"),
+const TABS: [(&str, &str); 12] = [
+    ("guided", "Guided"), ("letters", "Letters"), ("marks", "Punctuation"), ("accents", "Accents"), ("pairs", "Key pairs"), ("symbols", "Symbols"), ("numbers", "Numbers"),
+    ("nav", "Navigation"), ("numpad", "Numpad"), ("mouse", "Mouse"), ("mix", "Everything"), ("keys", "Shortcuts"),
 ];
 const HESITATE: f64 = 1.5; // seconds without a press before the hint for a known key appears
 const BREAK: f64 = 15.0 * 60.0;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Act { Tab(usize), Goal(f64), Lang, Hints, New, Reset, Dot }
+enum Act { Tab(usize), Goal(f64), Lang, Hints, Keyboard, New, Reset, Dot }
 
 struct Mouse { dots: usize, at: (f32, f32), t0: Option<Instant>, done: Option<f64> }
 
@@ -72,7 +74,8 @@ impl App {
         };
         let tab = TABS.iter().position(|t| t.0 == st.last).unwrap_or(0);
         let hard = lesson::hard_letters(&layout);
-        let b = Brain::new(st, lesson::courses(&layout), hard, (unix() * 1000.0) as u64, unix());
+        let right = lesson::right_letters(&layout);
+        let b = Brain::new(st, lesson::courses(&layout), hard, right, (unix() * 1000.0) as u64, unix());
         let mut a = App {
             layout, b, file, fonts: Rc::new(Fonts::new()), tab, lesson: None, note: String::new(), active: 0.0, next_break: BREAK, reset_armed: false,
             mouse: Mouse { dots: 0, at: (0.5, 0.5), t0: None, done: None }, hits: vec![], pointer: (0.0, 0.0),
@@ -135,6 +138,10 @@ impl App {
                 self.b.st.hints = match self.b.st.hints.as_str() { "always" => "late", "late" => "never", _ => "always" }.into();
                 self.save();
             }
+            Act::Keyboard => {
+                self.b.st.keyboard = !self.b.st.keyboard;
+                self.save();
+            }
             Act::New => self.start(),
             Act::Reset if armed => {
                 if let Some(id) = self.lesson.as_ref().map(|l| l.id) {
@@ -178,7 +185,7 @@ impl App {
         let new = self.b.finish(id, wpm, acc);
         self.start();
         self.note = if !new.is_empty() {
-            format!("New: {}. ", new.iter().map(|k| show_item(k)).collect::<Vec<_>>().join(" and "))
+            format!("New: {}. ", new.iter().map(|k| self.show_item(id, k)).collect::<Vec<_>>().join(" and "))
         } else if acc < 0.9 {
             format!("{:.0}% accuracy. Go slower: errors teach the wrong movement. ", acc * 100.0)
         } else {
@@ -204,7 +211,7 @@ impl App {
         let Some(l) = self.lesson.as_mut() else { return };
         let before = l.i;
         if l.typed(&mut self.b, c, now) {
-            self.note = "You typed the keys one by one. Press the two red keys together.".into();
+            self.note = "You typed the keys one by one. Press the two marked keys together.".into();
         } else if l.i > before {
             self.note.clear();
             self.after_press();
@@ -216,7 +223,8 @@ impl App {
     }
 
     fn key_name(&self, p: Option<Pos>) -> String {
-        p.map_or("?".into(), |p| self.layout.label(0, p))
+        let t = p.map_or("?".into(), |p| self.layout.label(0, p));
+        if t == "Fn" { NAMES[LAYER_FN].into() } else { full(&t).into() } // the same names as on the picture
     }
 
     fn key(&mut self, e: &KeyEvent) {
@@ -263,6 +271,7 @@ impl App {
             return;
         }
         match &e.logical_key {
+            Key::Named(NamedKey::Backspace) | Key::Dead(_) if l.after && l.dead => {} // the accent key sends these
             Key::Named(NamedKey::Backspace) => {
                 self.note = format!("You do not need Backspace here. If you did not press it, autocorrect is on: {} to turn it off.", self.auto_key());
             }
@@ -305,7 +314,10 @@ impl App {
         let mut x = c.text(0.0, 36.0, "Silakka ", 17.0, true, TEXT);
         x += c.text(x, 36.0, "Trainer", 17.0, true, RED) + 18.0;
         let (x0, mut y) = (x, 20.0);
-        for (i, (_, name)) in TABS.iter().enumerate() {
+        for (i, (id, name)) in TABS.iter().enumerate() {
+            if matches!(*id, "pairs" | "marks") && !self.b.courses.iter().any(|c| c.id == *id) {
+                continue; // this layout does not have it
+            }
             let tw = c.width(name, 15.0, true) + 20.0;
             if x + tw > width {
                 (x, y) = (x0, y + 38.0);
@@ -338,17 +350,35 @@ impl App {
         match id {
             "guided" => format!("The teacher picks each lesson: first letters, then layers and symbols too. Turn the keyboard autocorrect off first: {} (both halves show a dim red light). Look at this screen, not at your hands.", self.auto_key()),
             "letters" => format!("A new letter opens when the open letters are fast, safe and correct. Turn the keyboard autocorrect off first: {}.", self.auto_key()),
+            "marks" => "These keys need no layer. The right index finger types ' and / above, the comma beside A, and - below A. The ring finger types the period below U. After each one, go back to A.".into(),
+            "accents" if self.layout.accent().is_some() => "Type the letter first, then tap the accent key: a gives ã, and c gives ç. If the accent is wrong, tap again for the next one.".into(),
+            "accents" if self.layout.chord('á').is_some() => "Put one finger between the two marked keys and press both. The vowel and the key above it give ´. The vowel and the key below it give ã and ê. For the other accents, press the accent key first.".into(),
             "accents" => "Portuguese accents. Press the accent key first, then the vowel: ~ then a gives ã. Shift + ~ gives ^, and Shift + ´ gives `. The Shift item is for capital letters.".into(),
-            "pairs" if self.lesson.is_none() => "The Colemak layout has no key pairs. Change to Enthium to use them.".into(),
-            "pairs" => "Press the two red keys together for ção, ções and ´. Tap Shift or Ctrl, release it, then press the key. The PC cannot see which key you used for ´, so check that yourself.".into(),
-            "symbols" => format!("Hold {} with your right thumb, then press the yellow symbol. For ~ and ^, release the thumb and press Space after them.", self.key_name(self.layout.hold(4))),
+            "pairs" if self.lesson.is_none() => "This layout has no key pairs. You do not need this page.".into(),
+            "pairs" => "Press the two marked keys together for the endings, the short words and ´. Tap Shift or Ctrl, release it, then press the key. The PC cannot see which key you used for ´, so check that yourself.".into(),
+            "symbols" => format!("Hold {} with your right thumb, then press the marked symbol. For ~ and ^, release the thumb and press Space after them.", self.key_name(self.layout.hold(4))),
             "numbers" => "The number row. Reach up with the finger of the same column, then come back to the home row.".into(),
             "nav" => format!("Hold {f} with your thumb. The arrows are then under your right home row, and Ctrl, Shift, Alt and Super are under your left home row."),
             "numpad" => format!("Turn the numpad on first: hold {f} and press {}. 4 5 6 are on the right home row. To turn it off, tap the right inner thumb key two times.", self.key_name(self.layout.at(LAYER_FN, KC_NUM_TOGGLE))),
-            "mouse" => format!("Turn the mouse layer on or off: hold {f} and press {}. Move the pointer with the left hand, and click with the right index finger. Click ten red dots.", self.key_name(self.layout.at(LAYER_FN, KC_MOUSE_TOGGLE))),
+            "mouse" if self.layout.at(0, 0x5223).is_some() => "Hold Mouse with your right thumb. Move the pointer with the left hand, and click with the right index finger. Release the thumb to type again. Click ten dots.".into(),
+            "mouse" => format!("Turn the mouse layer on or off: hold {f} and press {}. Move the pointer with the left hand, and click with the right index finger. Click ten dots.", self.key_name(self.layout.at(LAYER_FN, KC_MOUSE_TOGGLE))),
             "mix" => "Real sentences and commands with all letters, accents, capitals, numbers and symbols. Come here when the other courses feel easy.".into(),
             _ => "Hyprland takes these keys before this window sees them, so there is no drill. Read one line, then try it.".into(),
         }
+    }
+
+    /// The name of a course item. Lontra has no accent signs of its own: show the letters.
+    fn show_item(&self, id: &str, i: &str) -> String {
+        let letters = id == "accents" && self.layout.accent().is_some();
+        match i {
+            "A" => "Shift",
+            "~" if letters => "ã õ",
+            "´" if letters => "á é í ó ú",
+            "^" if letters => "â ê ô",
+            "`" if letters => "à",
+            i => i,
+        }
+        .into()
     }
 
     fn draw_lesson(&mut self, c: &mut Canvas, mut y: f32, width: f32) {
@@ -361,7 +391,7 @@ impl App {
             shown.extend(items.iter().filter(|i| !p.open.contains(i)));
             let mut x = 0.0;
             for it in shown {
-                let (t, open) = (show_item(it), p.open.contains(it));
+                let (t, open) = (self.show_item(l.id, it), p.open.contains(it));
                 let w = (c.width(&t, 15.0, true) + 14.0).max(33.0);
                 if x + w > width {
                     (x, y) = (0.0, y + 36.0);
@@ -401,7 +431,7 @@ impl App {
         let mut why = if l.focus == "mix" { String::new() } else {
             let sk = p.skills.get(&l.focus).filter(|s| s.seen());
             let how = sk.map_or("new".to_string(), |s| format!("{:.0} WPM, {:.0}% correct, goal {:.0} WPM", 12000.0 / s.ms(), s.correct() * 100.0, 12000.0 / self.b.target(l.id, &l.focus)));
-            format!("Focus: {} ({how})", show_item(&l.focus))
+            format!("Focus: {} ({how})", self.show_item(l.id, &l.focus))
         };
         if self.tab == 0 {
             let name = TABS.iter().find(|t| t.0 == l.id).map_or("", |t| t.1);
@@ -443,7 +473,9 @@ impl App {
             c.text(0.0, y + 18.0, "Try to remember. The hint comes if you wait or make an error.", 14.5, false, FAINT);
         }
         y += 46.0;
-        y = self.draw_keys(c, &l, hint.as_ref(), y, width) + 16.0;
+        if self.b.st.keyboard {
+            y = self.draw_keys(c, &l, hint.as_ref(), y, width) + 16.0;
+        }
         self.lesson = Some(l);
         // Settings.
         let mut x = 0.0;
@@ -455,7 +487,8 @@ impl App {
         x += 48.0;
         let lang = match self.b.st.lang.as_str() { "en" => "Words: English", "pt" => "Words: Portuguese", _ => "Words: both" };
         let hints = match self.b.st.hints.as_str() { "late" => "Hints: after a wait", "never" => "Hints: off", _ => "Hints: always" };
-        for (t, a) in [(lang, Act::Lang), (hints, Act::Hints), ("New lesson (Tab)", Act::New),
+        let keyboard = if self.b.st.keyboard { "Keyboard: shown" } else { "Keyboard: hidden" };
+        for (t, a) in [(lang, Act::Lang), (hints, Act::Hints), (keyboard, Act::Keyboard), ("New lesson (Tab)", Act::New),
             (if self.reset_armed { "Click again to delete" } else { "Reset course" }, Act::Reset)] {
             let w = c.width(t, 15.0, true) + 22.0;
             self.button(c, x, y, w, t, a == Act::Reset && self.reset_armed, a);
@@ -516,32 +549,18 @@ impl App {
     }
 
     fn draw_keys(&self, c: &mut Canvas, l: &Lesson, h: Option<&lesson::Hint>, y: f32, width: f32) -> f32 {
-        // Same proportions as the key map panel: 12 keys, 10 gaps and the space between the halves.
-        let u = width / 1036.0;
-        let (kw, kh, gap) = (78.0 * u, 47.0 * u, 6.0 * u);
+        let u = width / keys::WIDTH;
         let layer = h.map_or(l.layer(), |h| h.layer);
-        for &(r, col) in &self.layout.order {
-            let x = if r < 5 { col as f32 * (kw + gap) } else { width - kw - col as f32 * (kw + gap) };
-            let ky = y + (r % 5) as f32 * (kh + gap);
-            let go = h.is_some_and(|h| h.go == Some((r, col)) || h.also == Some((r, col)));
-            let hold = h.is_some_and(|h| h.hold.iter().any(|x| x.0 == (r, col)));
-            let base = self.layout.label(0, (r, col));
-            let main = if layer > 0 { self.layout.label(layer, (r, col)) } else { base.clone() };
-            let (fill, border, bw) = if go { (RED, RED, 1.0) } else if hold { ((44, 37, 16), YELLOW, 2.0) } else { (CARD, LINE, 1.0) };
-            c.rect(x, ky, kw, kh, 9.0 * u, fill, border, bw);
-            let (t, colour) = if main.is_empty() { (&base, FAINT) } else { (&main, if go { TEXT } else if layer > 0 { LAYER[layer] } else if main.chars().count() > 1 { DIM } else { TEXT }) };
-            let colour = if hold { YELLOW } else { colour };
-            c.center(x + kw / 2.0, ky + kh / 2.0, t, if t.chars().count() > 1 { 13.0 } else { 19.0 } * u, true, colour);
-            if layer == 0 && l.id != brain::LETTERS {
-                for (ly, cx, cy) in [(4, 0, 0), (LAYER_PAD, 1, 0), (LAYER_FN, 0, 1), (3, 1, 1)] {
-                    let t = self.layout.label(ly, (r, col));
-                    let sz = 10.5 * u;
-                    let tx = if cx == 0 { x + 6.0 * u } else { x + kw - 6.0 * u - c.width(&t, sz, true) };
-                    c.text(tx, ky + if cy == 0 { 9.0 * u } else { kh - 8.0 * u }, &t, sz, true, if go { TEXT } else { LAYER[ly] });
-                }
-            }
+        let mut k = Canvas { px: &mut *c.px, w: c.w, h: c.h, s: c.s * u, ox: c.ox, fonts: c.fonts };
+        for &p in &self.layout.order {
+            let mark = match h {
+                Some(h) if h.go == Some(p) || h.also == Some(p) => Mark::Press,
+                Some(h) if h.hold.iter().any(|x| x.0 == p) => Mark::Hold,
+                _ => Mark::None,
+            };
+            keys::draw_key(&mut k, &self.layout, layer, p, (0.0, y / u), mark);
         }
-        y + 5.0 * kh + 4.0 * gap
+        y + keys::HEIGHT * u
     }
 
     fn draw_mouse(&mut self, c: &mut Canvas, y: f32, width: f32) {
@@ -584,12 +603,9 @@ impl App {
     }
 }
 
-fn show_item(i: &str) -> String {
-    if i == "A" { "Shift".into() } else { i.to_string() }
-}
-
 /// A key cap in the hint line. Returns the x after it.
 fn cap(c: &mut Canvas, x: f32, y: f32, t: &str) -> f32 {
+    let t = full(t);
     let w = c.width(t, 16.0, true) + 22.0;
     c.rect(x, y + 2.0, w, 32.0, 8.0, CARD, LINE, 1.0);
     c.center(x + w / 2.0, y + 18.0, t, 16.0, true, TEXT);
@@ -608,9 +624,15 @@ fn wrap(c: &Canvas, t: &str, width: f32, size: f32) -> Vec<String> {
 
 /// Written by hand from ~/.config/hypr/config/binds.lua: change both together.
 fn shortcuts(l: &Layout) -> Vec<(String, String)> {
-    let en = l.name == "enthium";
-    let (nav, prev, next, alt) = if en { ("K H T N", "M", "G", "Alt + ") } else { ("M N E I", "H", ",", "") };
+    let (files, editor) = match l.name.as_str() { "lontra" => ("E", "T"), "colemak" => ("Y", "T"), _ => ("Y", "E") };
+    let (nav, prev, next, alt, pad) = match l.name.as_str() {
+        "lontra" => ("arrows (right home row)", "- (below ↓)", "Y (below ↑)", "", "S"),
+        "capivara" => ("K S T N", "M", "G", "Alt + ", "H"),
+        "enthium" => ("K H T N", "M", "G", "Alt + ", "S"),
+        _ => ("M N E I", "H", ",", "", "S"),
+    };
     let base = |p: Pos| label(l.keys[0][p.0][p.1]);
+    let fn_key = NAMES[LAYER_FN]; // as on the picture
     [
         (format!("Super + {nav}"), "Focus the window on the left, below, above, right"),
         (format!("Super + Shift + {nav}"), "Move the window"),
@@ -621,21 +643,21 @@ fn shortcuts(l: &Layout) -> Vec<(String, String)> {
         ("Super + Shift + 1–5".into(), "Move the window to a workspace"),
         ("Super + Backspace".into(), "Go back to the last workspace"),
         ("Super + Alt + 1 / 2".into(), "Focus a monitor"),
-        ("Super + Q".into(), "Close the window"),
+        (format!("Super + Q{}", if l.name == "lontra" { " (the B key)" } else { "" }), "Close the window"),
         ("Super + D / F".into(), "Maximize / fullscreen"),
         ("Super + Alt + Space".into(), "Float the window"),
-        ("Super + S".into(), "Scratchpad"),
+        (format!("Super + {pad}"), "Scratchpad"),
         ("Super + Space".into(), "App launcher"),
         ("Super + Enter".into(), "Terminal"),
-        ("Super + Y".into(), "Files (yazi)"),
+        (format!("Super + {files}"), "Files"),
         ("Super + W".into(), "Browser"),
-        (format!("Super + {}", if en { "E" } else { "T" }), "Text editor"),
+        (format!("Super + {editor}"), "Text editor"),
         ("Super + V".into(), "Clipboard history"),
         ("Super + L".into(), "Lock the screen"),
         (format!("Super + {alt}K"), "Show or hide the key map panel"),
         (format!("Super + {alt}G"), "Gaming workspace"),
-        (format!("Fn + {}", base((2, 5))), "Gaming layer on. To stop it: Fn (left outer thumb) + G"),
-        (format!("Fn + {}", base((1, 5))), "Autocorrect on / off"),
+        (format!("{fn_key} + {}", base((2, 5))), if l.name == "lontra" { "Gaming layer on / off" } else { "Gaming layer on. To stop it: Fn (left outer thumb) + G" }),
+        (format!("{fn_key} + {}", base((1, 5))), "Autocorrect on / off"),
         ("Alt, two taps".into(), "Switch the KVM"),
     ].map(|(k, a)| (k, a.to_string())).to_vec()
 }
@@ -740,7 +762,7 @@ mod tests {
     /// Draw every tab in several window sizes: all buttons stay in the window. SHOTS=dir also writes pictures.
     #[test]
     fn every_page_fits_the_window() {
-        for name in ["enthium", "colemak"] {
+        for name in ["lontra", "capivara", "enthium", "colemak"] {
             let mut a = app(name, name);
             for (w, h) in [(849, 1385), (1100, 920), (1706, 1385), (640, 700)] {
                 for i in 0..TABS.len() {
@@ -764,12 +786,13 @@ mod tests {
     /// Each key of each course, with the space, has a highlight from the first moment.
     #[test]
     fn the_next_key_is_always_highlighted() {
-        for name in ["enthium", "colemak"] {
+        for name in ["lontra", "capivara", "enthium", "colemak"] {
             let mut a = app(name, &format!("hint-{name}"));
             for i in (0..TABS.len()).filter(|i| !["mouse", "keys"].contains(&TABS[*i].0)) {
                 a.open_tab(i);
                 if a.lesson.is_none() {
-                    assert!(name == "colemak" && TABS[i].0 == "pairs");
+                    let none = match TABS[i].0 { "pairs" => ["lontra", "colemak"].contains(&name), "marks" => name != "lontra", _ => false };
+                    assert!(none, "{name} has no {} lesson", TABS[i].1);
                     continue;
                 }
                 for _ in 0..3 {

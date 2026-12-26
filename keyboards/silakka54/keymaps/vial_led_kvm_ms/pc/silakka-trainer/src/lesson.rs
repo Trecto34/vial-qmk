@@ -1,6 +1,6 @@
 //! Courses, lesson text and the running lesson.
 use crate::brain::{plain, Brain, Course, Press, LETTERS};
-use crate::layout::{split_accent, Layout, Pos, Stroke, LAYER_FN, LAYER_PAD, LAYER_SYM};
+use crate::layout::{split_accent, without_accent, Layout, Pos, Stroke, LAYER_FN, LAYER_PAD, LAYER_SYM};
 use std::collections::BTreeSet;
 use winit::keyboard::KeyCode;
 
@@ -31,8 +31,14 @@ const SNIPPETS: [&str; 20] = [
     "{ \"key\": \"value\" }", "for f in *.txt; do", "s/^foo$/bar/", "let y = x > 3 && z < 7;",
 ];
 
+/// Punctuation that Lontra has on the letter layer, around the right index finger.
+const MARKS: &str = ",.-/'";
+const MARK_TEXTS: [&str; 14] = [
+    "don't", "it's", "you're", "can't", "that's", "i'm", "what's", "ls -la", "cd ../", "./run.sh", "rm -r ./tmp", "and/or", "e-mail", "guarda-chuva",
+];
+
 /// Word endings that the firmware types for two keys (MS_CAO and MS_COES in keymap.c).
-const ENDINGS: [(&str, u16); 2] = [("ção", 0x7E09), ("ções", 0x7E0A)];
+const ENDINGS: [(&str, u16); 6] = [("ção", 0x7E09), ("ções", 0x7E0A), ("que", 0x7E12), ("com", 0x7E13), ("você", 0x7E14), ("you", 0x7E15)];
 const KC_ACUTE: u16 = 0x2F;
 /// The firmware types an ending in about 40 ms. Fingers need much more time.
 const BURST: f64 = 0.15;
@@ -41,15 +47,20 @@ pub fn courses(l: &Layout) -> Vec<Course> {
     let chars = |s: &str| s.chars().map(String::from).collect();
     let shows = |v: Vec<KeyDef>| v.into_iter().map(|k| k.show).collect();
     let mut v = vec![
-        Course { id: LETTERS, items: chars("abcdefghijklmnopqrstuvwxyz"), start: 6, ease: 1.0 },
+        Course { id: LETTERS, items: chars("abcdefghijklmnopqrstuvwxyz"), start: 2, ease: 1.0 },
         Course { id: "accents", items: chars("~´ç^A`"), start: 2, ease: 1.4 },
-        Course { id: "pairs", items: ["ção", "´", "A", "ções", "Ctrl"].map(String::from).to_vec(), start: 2, ease: 1.6 },
+        Course { id: "pairs", items: ["ção", "´", "A", "ções", "Ctrl", "que", "com", "você", "you"].into_iter()
+            .filter(|i| ENDINGS.iter().find(|e| e.0 == *i).is_none_or(|e| l.combo(e.1).is_some())).map(String::from).collect(), start: 2, ease: 1.6 },
         Course { id: "symbols", items: chars("-/_:\"~=&|;()@*{}[]><#$+?!'%\\^"), start: 4, ease: 1.6 },
         Course { id: "numbers", items: chars("1234567890"), start: 4, ease: 1.3 },
         Course { id: "nav", items: shows(nav_keys()), start: 4, ease: 1.5 },
         Course { id: "numpad", items: shows(pad_keys()), start: 4, ease: 1.3 },
         Course { id: "mix", items: vec!["mix".into()], start: 1, ease: 1.3 },
     ];
+    if l.accent().is_some() {
+        v.iter_mut().filter(|c| c.id == "symbols").for_each(|c| c.items.retain(|i| !MARKS.contains(i.as_str())));
+        v.insert(1, Course { id: "marks", items: chars(MARKS), start: 2, ease: 1.2 });
+    }
     if [KC_ACUTE, ENDINGS[0].1, ENDINGS[1].1].iter().any(|k| l.combo(*k).is_none()) {
         v.retain(|c| c.id != "pairs"); // Colemak has no key pairs
     }
@@ -96,6 +107,11 @@ pub fn hard_letters(l: &Layout) -> BTreeSet<char> {
     ('a'..='z').filter(|c| l.strokes(*c, false).is_some_and(|s| s[0].p.1 < 2 && s[0].p.0 % 5 < 4)).collect()
 }
 
+/// Letters on the right half of the keyboard (matrix rows 5-9).
+pub fn right_letters(l: &Layout) -> BTreeSet<char> {
+    ('a'..='z').filter(|c| l.strokes(*c, false).is_some_and(|s| s[0].p.0 >= 5)).collect()
+}
+
 fn item_of(id: &str, c: char) -> Option<String> {
     match id {
         "accents" => {
@@ -106,15 +122,16 @@ fn item_of(id: &str, c: char) -> Option<String> {
         "mix" => (c != ' ').then(|| "mix".into()),
         "symbols" => (!c.is_alphanumeric() && !" .,".contains(c)).then(|| c.into()),
         "numbers" => c.is_ascii_digit().then(|| c.into()),
+        "marks" => MARKS.contains(c).then(|| c.into()),
         _ => c.is_ascii_lowercase().then(|| c.into()),
     }
 }
 
-/// The items of the pairs course in one word, or None if the word has other accents.
-fn pair_items(w: &str) -> Option<Vec<String>> {
+/// The items of the pairs course in one word, or None if the word has other accents. `known`: all items of the course.
+fn pair_items(w: &str, known: &[String]) -> Option<Vec<String>> {
     let (mut rest, mut v) = (w.to_string(), vec![]);
     for (e, _) in ENDINGS {
-        if rest.contains(e) {
+        if rest.contains(e) && known.iter().any(|k| k == e) {
             rest = rest.replace(e, "");
             v.push(e.to_string());
         }
@@ -157,8 +174,9 @@ fn text(b: &mut Brain, id: &str, focus: &str, limit: Option<&BTreeSet<char>>) ->
             }
         }
         "pairs" => {
-            let all: Vec<(String, Vec<String>)> = b.words.iter().filter(|w| w.pt && w.w.chars().count() > 2)
-                .filter_map(|w| Some((w.w.clone(), pair_items(&w.w)?)))
+            let known = b.courses.iter().find(|c| c.id == id).map(|c| c.items.clone()).unwrap_or_default();
+            let all: Vec<(String, Vec<String>)> = b.words.iter().filter(|w| (w.pt || w.w.contains("you")) && w.w.chars().count() > 2)
+                .filter_map(|w| Some((w.w.clone(), pair_items(&w.w, &known)?)))
                 .filter(|(_, h)| h.iter().all(|x| b.st.courses[id].open.contains(x))).collect();
             while !full(&out, 110) {
                 let it = b.pick(id, focus);
@@ -174,8 +192,24 @@ fn text(b: &mut Brain, id: &str, focus: &str, limit: Option<&BTreeSet<char>>) ->
                 out.push(if it == "A" { capital(w) } else { w.clone() });
             }
         }
+        "marks" => {
+            let words: Vec<String> = b.words.iter().filter(|w| (2..8).contains(&w.w.len()) && plain(&w.w) && fits(&w.w)).take(600).map(|w| w.w.clone()).collect();
+            while !full(&out, 100) {
+                let m = b.pick(id, focus);
+                let ready: Vec<&str> = MARK_TEXTS.into_iter().filter(|t| t.contains(&m) && fits(t) && t.chars().all(|c| item_of(id, c).is_none_or(|_| open.contains(&c)))).collect();
+                let mut word = || words[b.rng.below(words.len())].clone();
+                let (x, y) = (word(), word());
+                out.push(match m.as_str() {
+                    _ if !ready.is_empty() && b.rng.f() < 0.5 => ready[b.rng.below(ready.len())].into(),
+                    "-" | "/" => format!("{x}{m}{y}"),
+                    "'" => format!("'{x}'"),
+                    _ => format!("{x}{m}"),
+                });
+            }
+        }
         "symbols" => {
-            let snip: Vec<&str> = SNIPPETS.into_iter().filter(|s| fits(s) && s.chars().all(|c| item_of(id, c).is_none_or(|_| open.contains(&c)))).collect();
+            let known = b.courses.iter().find(|c| c.id == id).map(|c| c.items.concat()).unwrap_or_default();
+            let snip: Vec<&str> = SNIPPETS.into_iter().filter(|s| fits(s) && s.chars().all(|c| !known.contains(c) || open.contains(&c))).collect();
             let words: Vec<String> = b.words.iter().filter(|w| !w.pt && w.w.len() < 6 && plain(&w.w) && fits(&w.w)).take(300).map(|w| w.w.clone()).collect();
             while !full(&out, 90) {
                 if !snip.is_empty() && b.rng.f() < 0.25 {
@@ -227,13 +261,14 @@ pub struct Lesson {
     pub toks: Vec<Tok>,
     pub keys: Vec<KeyDef>,
     pub i: usize,
-    pub dead: bool,  // the accent key is down, the letter comes next
+    pub dead: bool,  // the first of the two keys of an accented letter is done
+    pub after: bool, // the accent key comes after the letter (Lontra)
     pub miss: bool,  // the current key already had an error
     pub bad: BTreeSet<usize>,
     pub last: Option<f64>, // seconds
     pub time: f64,         // active seconds
     strokes: usize,
-    after: Vec<char>, // what the user typed since the error on the current key
+    since: Vec<char>, // what the user typed since the error on the current key
     burst: (usize, f64), // characters of a word ending so far, and the time of the first one
     untimed: bool,    // the next presses were typed already: they have no time of their own
     word: String,
@@ -265,10 +300,11 @@ impl Lesson {
             let letters: BTreeSet<char> = b.st.courses[LETTERS].open.iter().flat_map(|s| s.chars()).collect();
             let t = text(b, id, &focus, guided.then_some(&letters));
             let sym = id == "symbols" || id == "mix";
+            let known = b.courses.iter().find(|c| c.id == id).map(|c| c.items.clone()).unwrap_or_default();
             let mut rest = t.as_str();
             while let Some(c) = rest.chars().next() {
                 if id == "pairs" {
-                    if let Some((e, _)) = ENDINGS.iter().find(|e| rest.starts_with(e.0)) {
+                    if let Some((e, _)) = ENDINGS.iter().find(|e| rest.starts_with(e.0) && l.combo(e.1).is_some()) {
                         toks.push(Tok { show: (*e).into(), item: Some((*e).into()), want: Want::Pair(e) });
                         rest = &rest[e.len()..];
                         continue;
@@ -281,11 +317,11 @@ impl Lesson {
                 }
                 rest = &rest[c.len_utf8()..];
                 if let Some(s) = l.strokes(c, sym) {
-                    toks.push(Tok { show: c.into(), item: item_of(id, c), want: Want::Char(c, s) });
+                    toks.push(Tok { show: c.into(), item: item_of(id, c).filter(|i| known.contains(i)), want: Want::Char(c, s) });
                 }
             }
         }
-        Lesson { id, focus, toks, keys, i: 0, dead: false, miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, after: vec![], burst: (0, 0.0), untimed: false, word: String::new(), word_bad: false }
+        Lesson { id, focus, toks, keys, i: 0, dead: false, after: l.accent().is_some(), miss: false, bad: BTreeSet::new(), last: None, time: 0.0, strokes: 0, since: vec![], burst: (0, 0.0), untimed: false, word: String::new(), word_bad: false }
     }
 
     pub fn layer(&self) -> usize {
@@ -331,7 +367,7 @@ impl Lesson {
         self.miss = false;
         self.dead = false;
         self.burst.0 = 0;
-        self.after.clear();
+        self.since.clear();
     }
 
     /// One character of a word ending. Returns true if the user typed the ending key by key.
@@ -366,10 +402,10 @@ impl Lesson {
         let ch = |i: usize| self.toks.get(i).and_then(|t| if let Want::Char(c, _) = t.want { Some(c) } else { None });
         let Some(want) = ch(self.i) else { return false };
         if self.miss {
-            self.after.push(got);
+            self.since.push(got);
             let next = |n: usize| (1..=n).map(|k| ch(self.i + k)).collect::<Option<Vec<char>>>();
-            let wrong_key = self.after.len() == 3 && next(2).is_some_and(|n| self.after[1..] == n[..]);
-            let left_out = self.after.len() == 3 && next(3).is_some_and(|n| self.after == n);
+            let wrong_key = self.since.len() == 3 && next(2).is_some_and(|n| self.since[1..] == n[..]);
+            let left_out = self.since.len() == 3 && next(3).is_some_and(|n| self.since == n);
             if wrong_key || left_out {
                 self.untimed = true;
                 for _ in 0..if left_out { 4 } else { 3 } {
@@ -379,11 +415,15 @@ impl Lesson {
                 return false;
             }
         }
-        if got == want {
+        // Lontra: the plain letter comes first, and the accent key can show another accent of it first.
+        let letter = without_accent(want).filter(|_| self.after && !self.miss);
+        if got != want && letter.is_some_and(|l| without_accent(got).unwrap_or(got) == l) {
+            self.dead = true;
+        } else if got == want {
             self.right(b, now);
         } else {
             if !self.miss {
-                self.after.push(got);
+                self.since.push(got);
             }
             self.wrong(b, Some(got));
         }
@@ -420,6 +460,14 @@ impl Lesson {
         let two = |code: u16| l.combo(code).map(|[a, b]| Hint { go: Some(a), also: Some(b), tap: false, hold: vec![], layer: 0 });
         Some(match &self.toks.get(self.i)?.want {
             Want::Pair(e) => two(ENDINGS.iter().find(|x| x.0 == *e)?.1)?,
+            Want::Char(c, _) if !self.dead && self.prev_letter().and_then(|p| l.magic(p)).is_some_and(|m| m.0 == *c) => {
+                Hint { go: self.prev_letter().and_then(|p| l.magic(p)).map(|m| m.1), also: None, tap: false, hold: vec![], layer: 0 }
+            }
+            Want::Char(c, _) if !self.dead && l.chord(*c).is_some() => {
+                let [a, b] = l.chord(*c)?;
+                let hold = if c.is_uppercase() { l.shift().map(|p| (p, "Shift".to_string())).into_iter().collect() } else { vec![] };
+                Hint { go: Some(a), also: Some(b), tap: true, hold, layer: 0 }
+            }
             Want::Char(c, _) if self.id == "pairs" && !self.dead && item_of("pairs", *c).is_some_and(|i| i == "´") => two(KC_ACUTE)?,
             Want::Key(k) if self.id == "pairs" => {
                 let hid = self.keys[*k].hid;
@@ -430,7 +478,7 @@ impl Lesson {
                 let (k, layer) = (&self.keys[*k], self.layer());
                 let mut hold = vec![];
                 if layer == LAYER_FN {
-                    hold.extend(l.hold(LAYER_FN).map(|p| (p, "Fn".to_string())));
+                    hold.extend(l.hold(LAYER_FN).map(|p| (p, "Navigation".to_string())));
                     if k.ctrl {
                         hold.extend(l.at(LAYER_FN, 0xE0).map(|p| (p, "Ctrl".to_string())));
                     }
@@ -461,12 +509,66 @@ mod tests {
     use super::*;
     use crate::brain::State;
 
+    /// Lontra: a letter and then the accent key is one correct character. A letter without its accent is an error.
+    #[test]
+    fn the_accent_key_comes_after_the_letter() {
+        let l = Layout::named("lontra").unwrap();
+        let mut b = Brain::new(State::default(), courses(&l), hard_letters(&l), right_letters(&l), 42, 1e9);
+        for (typed, errors, at) in [("naão", 0, 3), ("naáão", 0, 3), ("nao", 1, 1), ("não", 0, 3)] {
+            let mut le = Lesson::new(&mut b, &l, LETTERS, false);
+            le.toks = "não é".chars().map(|c| Tok { show: c.into(), item: None, want: Want::Char(c, l.strokes(c, false).unwrap()) }).collect();
+            for (i, c) in typed.chars().enumerate() {
+                if i == 2 && typed == "naão" {
+                    assert!(le.hint(&l).unwrap().go == l.accent());
+                }
+                le.typed(&mut b, c, 10.0 + i as f64);
+            }
+            assert_eq!((le.bad.len(), le.i), (errors, at), "{typed}");
+        }
+    }
+
+    /// The letters start with two keys: one on each half of the keyboard.
+    /// Lontra: the five marks have their own course, need no thumb key, and are not taught again as symbols.
+    #[test]
+    fn marks_need_no_layer() {
+        let l = Layout::named("lontra").unwrap();
+        let c = courses(&l);
+        let items = |id: &str| c.iter().find(|c| c.id == id).unwrap().items.concat();
+        assert_eq!(items("marks"), MARKS);
+        assert!(!items("symbols").contains(|c| MARKS.contains(c)));
+        let mut b = Brain::new(Default::default(), courses(&l), hard_letters(&l), right_letters(&l), 7, 0.0);
+        for id in ["marks", "symbols", "mix"] {
+            for _ in 0..20 {
+                let mut les = Lesson::new(&mut b, &l, id, false);
+                for i in 0..les.toks.len() {
+                    les.i = i;
+                    if les.toks[i].show.chars().all(|c| MARKS.contains(c)) {
+                        let h = les.hint(&l).unwrap();
+                        assert!(h.layer == 0 && h.hold.is_empty(), "{id}: {}", les.toks[i].show);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn letters_start_with_one_key_per_half() {
+        for name in ["lontra", "capivara", "enthium", "colemak"] {
+            let l = Layout::named(name).unwrap();
+            let right = right_letters(&l);
+            let b = Brain::new(State::default(), courses(&l), hard_letters(&l), right.clone(), 42, 1e9);
+            let open = &b.st.courses[LETTERS].open;
+            assert_eq!(open.len(), 2, "{name}: {open:?}");
+            assert_eq!(open.iter().filter(|s| right.contains(&s.chars().next().unwrap())).count(), 1, "{name}: {open:?}");
+        }
+    }
+
     /// Every course, both layouts: play lessons until all keys are open; each key must have a hint.
     #[test]
     fn every_course_can_be_finished() {
-        for name in ["enthium", "colemak"] {
+        for name in ["lontra", "capivara", "enthium", "colemak"] {
             let l = Layout::named(name).unwrap();
-            let mut b = Brain::new(State::default(), courses(&l), hard_letters(&l), 42, 1e9);
+            let mut b = Brain::new(State::default(), courses(&l), hard_letters(&l), right_letters(&l), 42, 1e9);
             for c in courses(&l) {
                 let mut n = 0;
                 loop {

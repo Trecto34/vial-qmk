@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Switch the Silakka54 (direct USB only, not the KVM) and the Hyprland binds: silakka-layout colemak|enthium"""
+"""Switch the Silakka54 (direct USB only, not the KVM) and the Hyprland binds: silakka-layout lontra|capivara|enthium|colemak"""
 import importlib, json, os, re, struct, sys
 
 P = "/home/trecto/Projects/silakka54-firmware"
-FILES = {"colemak": "vial-raw-colemak-2026-12-22.json", "enthium": "vial-raw-enthium-pt.json"}
+FILES = {"lontra": "vial-raw-lontra.json", "capivara": "vial-raw-capivara.json", "colemak": "vial-raw-colemak-2026-12-22.json", "enthium": "vial-raw-enthium-pt.json"}
 HYPR = "/home/trecto/.config/hypr/config/variables.lua"
 KO = ("trigger", "replacement", "layers", "trigger_mods", "negative_mod_mask", "suppressed_mods", "options")
 
@@ -42,6 +42,8 @@ def bad_combos():
     return out
 
 
+for qsid, val in want["settings_raw"].items():  # combo time and mouse speed
+    xfer(struct.pack("<BBH", 0xFE, 0x0B, int(qsid)) + bytes.fromhex(val)[:28])
 for l, r, c, kc in bad_keys():
     xfer(struct.pack(">BBBBH", 5, l, r, c, kc))
 for i, raw in bad_overrides():
